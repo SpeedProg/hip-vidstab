@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+src/hip_vidstab/kernels/lib/*/*.so
+dist/
+build/bdist.*
+build/lib*/
+*.egg-info/

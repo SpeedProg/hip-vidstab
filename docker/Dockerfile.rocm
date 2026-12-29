@@ -1,0 +1,10 @@
+# ROCm builder: hipcc -> gfx1100/1101/1102/1200/1201 fatbin.
+# No GPU needed (device-independent compilation).
+# Usage: docker build -f docker/Dockerfile.rocm -t hip-vidstab-rocm-build .
+FROM rocm/dev-ubuntu-24.04:7.14-complete
+WORKDIR /src
+COPY src/hip_vidstab/kernels/vidstab_sad.hip /src/
+RUN hipcc -O3 -fPIC --shared -o /src/libvidstab_sad_hip.so /src/vidstab_sad.hip \
+      --offload-arch=gfx1100 --offload-arch=gfx1101 --offload-arch=gfx1102 \
+      --offload-arch=gfx1200 --offload-arch=gfx1201 \
+ && ls -la /src/libvidstab_sad_hip.so

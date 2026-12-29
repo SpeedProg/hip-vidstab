@@ -1,0 +1,3 @@
+# Source distribution carries sources, not prebuilt binaries (those ship
+# in the platform wheels built per flavor/arch matrix).
+global-exclude *.so
