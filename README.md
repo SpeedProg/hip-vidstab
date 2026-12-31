@@ -4,6 +4,9 @@ GPU (HIP/CUDA) camera-jitter measurement backend with
 ffmpeg-vidstab-compatible search semantics (`±0.5px` / `±2` stability
 tolerance, validated against `vidstabdetect`).
 
+On very shaky clips the results can differ more: in a comparison of 30 clips, 28 were within ±0.5 px of
+`vidstabdetect`, and two strongly shaking clips differed by 1.4 and 2.6 px.
+
 Measures per-frame-pair translation vectors on the GPU; callers aggregate
 them into whatever score they need. The released wheel contains the kernel
 library for **AMD (ROCm)**. The code also supports NVIDIA (CUDA), but nobody has
