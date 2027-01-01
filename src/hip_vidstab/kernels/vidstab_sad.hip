@@ -60,7 +60,7 @@ __global__ void sad_kernel(
     const int* fx, const int* fy, const int* fsize,
     const int* cx, const int* cy,
     const int* base_dx, const int* base_dy,
-    unsigned int* sad,
+    const unsigned int* bound, unsigned int* sad,
     int W, int H, int ms, int num_pairs, int num_fields, int num_cand) {
   long long gid = (long long)blockIdx.x * blockDim.x + threadIdx.x;
   if (gid >= (long long)num_pairs * num_fields * num_cand) return;
@@ -79,8 +79,10 @@ __global__ void sad_kernel(
     sad[gid] = 0xFFFFFFFFu;
     return;
   }
-  unsigned int sum = 0u;
+  // Sums only grow and a winner must be below the center's error, so stop there.
+  unsigned int sum = 0u, stop = bound[row];
   for (int y = 0; y < sz; ++y) {
+    if ((y & 3) == 0 && sum >= stop) break;
     const unsigned char* r0 = curr + (size_t)(c0y + y) * W + c0x;
     const unsigned char* r1 = prev + (size_t)(y0 + y) * W + x0;
     for (int x = 0; x < sz; x += 16) {
@@ -315,10 +317,15 @@ extern "C" int hip_process(
   CHECK(hipMemcpyAsync(d_raw, frames, pixels, hipMemcpyHostToDevice, st), -211);
   CHECK(hipMemcpyAsync((void*)d_table, table, table_ints * sizeof(int), hipMemcpyHostToDevice, st), -212);
   CHECK(hipMemsetAsync(d_tx, 0, 2 * rows * sizeof(int), st), -213);
+  CHECK(hipMemsetAsync(d_best, 0xFF, rows * sizeof(unsigned int), st), -214);
   LAUNCH(-220, blur_kernel, pixels, d_raw, d_blur, W, H, num_frames, blur_radius);
+  // The error at the center limits the coarse round.
+  LAUNCH(-215, sad_kernel, rows, d_blur, d_curr, d_prev, d_fx, d_fy, d_fs,
+         d_tx, d_ty, d_dx, d_dy, d_best, d_sad, W, H, ms, num_pairs, num_fields, 1);
+  LAUNCH(-216, win_kernel, rows, d_sad, d_dx, d_dy, d_tx, d_ty, d_best, ms, (int)rows, 1);
   for (int r = 0; r < 3; ++r) {
     LAUNCH(-221 - 2 * r, sad_kernel, rows * (size_t)cands[r], d_blur, d_curr, d_prev, d_fx, d_fy, d_fs,
-           d_tx, d_ty, d_dx + first[r], d_dy + first[r], d_sad, W, H, ms, num_pairs, num_fields, cands[r]);
+           d_tx, d_ty, d_dx + first[r], d_dy + first[r], d_best, d_sad, W, H, ms, num_pairs, num_fields, cands[r]);
     LAUNCH(-222 - 2 * r, win_kernel, rows, d_sad, d_dx + first[r], d_dy + first[r],
            d_tx, d_ty, d_best, ms, (int)rows, cands[r]);
   }
