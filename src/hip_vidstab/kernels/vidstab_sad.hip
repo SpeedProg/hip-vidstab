@@ -60,12 +60,16 @@ __global__ void sad_kernel(
     const int* fx, const int* fy, const int* fsize,
     const int* cx, const int* cy,
     const int* base_dx, const int* base_dy,
-    const unsigned int* bound, unsigned int* sad,
+    const unsigned int* bound, const double* contrast, double min_contrast, unsigned int* sad,
     int W, int H, int ms, int num_pairs, int num_fields, int num_cand) {
   long long gid = (long long)blockIdx.x * blockDim.x + threadIdx.x;
   if (gid >= (long long)num_pairs * num_fields * num_cand) return;
   int row = (int)(gid / num_cand);
   int c = (int)(gid % num_cand);
+  if (contrast[row] < min_contrast) {  // never selected
+    sad[gid] = 0xFFFFFFFFu;
+    return;
+  }
   int p = row / num_fields, f = row % num_fields;
   size_t frame = (size_t)W * (size_t)H;
   const unsigned char* curr = frames + (size_t)curr_idx[p] * frame;
@@ -246,7 +250,7 @@ extern "C" int hip_process(
     int* out_tx, int* out_ty, unsigned int* out_best, double* out_contrast,
     double* out_stats,
     int W, int H, int ms, int step_coarse, int blur_radius,
-    int num_pairs, int num_fields) {
+    int num_pairs, int num_fields, double min_contrast) {
   const int OOM = -2;
   const int block = 256;
   size_t P = (size_t)num_pairs, F = (size_t)num_fields, N = (size_t)num_frames;
@@ -319,17 +323,17 @@ extern "C" int hip_process(
   CHECK(hipMemsetAsync(d_tx, 0, 2 * rows * sizeof(int), st), -213);
   CHECK(hipMemsetAsync(d_best, 0xFF, rows * sizeof(unsigned int), st), -214);
   LAUNCH(-220, blur_kernel, pixels, d_raw, d_blur, W, H, num_frames, blur_radius);
+  LAUNCH(-227, contrast_kernel, rows, d_blur, d_curr, d_fx, d_fy, d_fs, d_contrast, W, H, num_pairs, num_fields);
   // The error at the center limits the coarse round.
   LAUNCH(-215, sad_kernel, rows, d_blur, d_curr, d_prev, d_fx, d_fy, d_fs,
-         d_tx, d_ty, d_dx, d_dy, d_best, d_sad, W, H, ms, num_pairs, num_fields, 1);
+         d_tx, d_ty, d_dx, d_dy, d_best, d_contrast, min_contrast, d_sad, W, H, ms, num_pairs, num_fields, 1);
   LAUNCH(-216, win_kernel, rows, d_sad, d_dx, d_dy, d_tx, d_ty, d_best, ms, (int)rows, 1);
   for (int r = 0; r < 3; ++r) {
     LAUNCH(-221 - 2 * r, sad_kernel, rows * (size_t)cands[r], d_blur, d_curr, d_prev, d_fx, d_fy, d_fs,
-           d_tx, d_ty, d_dx + first[r], d_dy + first[r], d_best, d_sad, W, H, ms, num_pairs, num_fields, cands[r]);
+           d_tx, d_ty, d_dx + first[r], d_dy + first[r], d_best, d_contrast, min_contrast, d_sad, W, H, ms, num_pairs, num_fields, cands[r]);
     LAUNCH(-222 - 2 * r, win_kernel, rows, d_sad, d_dx + first[r], d_dy + first[r],
            d_tx, d_ty, d_best, ms, (int)rows, cands[r]);
   }
-  LAUNCH(-227, contrast_kernel, rows, d_blur, d_curr, d_fx, d_fy, d_fs, d_contrast, W, H, num_pairs, num_fields);
   CHECK(hipEventRecord(e1, st), -230);
   CHECK(hipMemcpyAsync(out_tx, d_tx, rows * sizeof(int), hipMemcpyDeviceToHost, st), -231);
   CHECK(hipMemcpyAsync(out_ty, d_ty, rows * sizeof(int), hipMemcpyDeviceToHost, st), -232);

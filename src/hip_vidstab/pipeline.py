@@ -367,7 +367,7 @@ def _declare(lib: Any) -> Any:
     """Declare the functions of a kernel library."""
     pointer, integer = ctypes.c_void_p, ctypes.c_int
     lib.hip_process.restype = integer
-    lib.hip_process.argtypes = [pointer, integer] + [pointer] * 10 + [integer] * 7
+    lib.hip_process.argtypes = [pointer, integer] + [pointer] * 10 + [integer] * 7 + [ctypes.c_double]
     lib.hip_cached_bytes.restype = ctypes.c_size_t
     lib.hip_cached_bytes.argtypes = []
     lib.hip_release.restype = None
@@ -586,6 +586,7 @@ def _process_chunk(pairs: list[tuple[np.ndarray, np.ndarray]], lib: Any) -> dict
         BLUR_RADIUS,
         P,
         F,
+        MIN_CONTRAST,
     )
     if rc == _OUT_OF_MEMORY:
         raise _OutOfMemory("not enough GPU memory")
