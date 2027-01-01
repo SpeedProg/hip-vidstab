@@ -538,6 +538,24 @@ class _OutOfMemory(RuntimeError):
     """The batch does not fit into device memory."""
 
 
+def _distinct_frames(pairs: list[tuple[np.ndarray, np.ndarray]]) -> tuple[list[np.ndarray], np.ndarray]:
+    """Return the distinct frames and, for both sides of each pair, their index.
+
+    Consecutive pairs share frames: each one is uploaded and blurred only once.
+    Compares memory, not objects: video[i] is a new object every time.
+    """
+    slots: dict[tuple, int] = {}
+    frames: list[np.ndarray] = []
+    index = np.empty((2, len(pairs)), dtype=np.int32)
+    for p, pair in enumerate(pairs):
+        for side, frame in enumerate(pair):
+            slot = slots.setdefault((frame.ctypes.data, frame.strides), len(frames))
+            if slot == len(frames):
+                frames.append(np.ascontiguousarray(frame))
+            index[side, p] = slot
+    return frames, index
+
+
 def _process_chunk(pairs: list[tuple[np.ndarray, np.ndarray]], lib: Any) -> dict:
     """Measure one batch of pairs."""
     h, w = pairs[0][0].shape
@@ -546,20 +564,9 @@ def _process_chunk(pairs: list[tuple[np.ndarray, np.ndarray]], lib: Any) -> dict
     P = len(pairs)
     fields = np.asarray(geo["fields"], dtype=np.int32)
 
-    # Consecutive pairs share frames: upload and blur each one only once.
-    # Compare memory, not objects: video[i] is a new object every time.
-    slots: dict[tuple, int] = {}
-    frames: list[np.ndarray] = []
-    index = np.empty((2, P), dtype=np.int32)
-    for p, pair in enumerate(pairs):
-        for side, frame in enumerate(pair):
-            slot = slots.setdefault((frame.ctypes.data, frame.strides), len(frames))
-            if slot == len(frames):
-                frames.append(frame)
-            index[side, p] = slot
-
     # These names must outlive the call: ctypes only sees their addresses.
-    pixels = np.stack(frames)
+    frames, index = _distinct_frames(pairs)
+    pointers = np.array([frame.ctypes.data for frame in frames], dtype=np.uintp)
     fx, fy, fs = (np.ascontiguousarray(fields[:, i]) for i in range(3))
     tx = np.zeros((P, F), dtype=np.int32)
     ty = np.zeros((P, F), dtype=np.int32)
@@ -567,7 +574,7 @@ def _process_chunk(pairs: list[tuple[np.ndarray, np.ndarray]], lib: Any) -> dict
     contrast = np.zeros((P, F), dtype=np.float64)
     stats = np.zeros(2, dtype=np.float64)
     rc = lib.hip_process(
-        pixels.ctypes.data,
+        pointers.ctypes.data,
         len(frames),
         index[0].ctypes.data,
         index[1].ctypes.data,

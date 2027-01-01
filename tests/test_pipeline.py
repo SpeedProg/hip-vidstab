@@ -147,14 +147,21 @@ def test_no_memory_for_a_launch_gets_smaller_batches(on_cpu):
     assert P.run(pairs)["vectors"] == whole
 
 
-def test_rows_of_one_array_are_uploaded_once(on_cpu, monkeypatch):
+def test_rows_of_one_array_are_uploaded_once(on_cpu):
     video = np.stack(_pan(np.random.default_rng(5), 120, 160, [(2, 1), (-4, 3), (0, 5)]))
-    uploaded = []
-    stack = np.stack
-    monkeypatch.setattr(P.np, "stack", lambda frames: uploaded.append(len(frames)) or stack(frames))
-    found = P.run([(video[i], video[i - 1]) for i in range(1, 4)])["vectors"]
-    assert uploaded == [4]
-    assert [v[:2] for v in found] == [(2.0, 1.0), (-4.0, 3.0), (0.0, 5.0)]
+    pairs = [(video[i], video[i - 1]) for i in range(1, 4)]
+    assert len(P._distinct_frames(pairs)[0]) == 4
+    assert [v[:2] for v in P.run(pairs)["vectors"]] == [(2.0, 1.0), (-4.0, 3.0), (0.0, 5.0)]
+
+
+def test_more_frames_than_fit_the_upload_buffers(on_cpu):
+    rng = np.random.default_rng(5)
+    scene = _scene(rng, 90, 90)
+    at = rng.integers(0, 11, (7500, 2))  # 37 MB, the two buffers hold 32 MB
+    frames = [scene[y : y + 70, x : x + 70] for x, y in at]
+    frames = [f.copy() if i % 2 else f for i, f in enumerate(frames)]  # with and without gaps in memory
+    vectors = P.run(_pairs(frames))["vectors"]
+    assert [v[:2] for v in vectors] == [tuple(map(float, d)) for d in np.diff(at, axis=0)]
 
 
 def test_views_with_the_same_start_are_different_frames(on_cpu):

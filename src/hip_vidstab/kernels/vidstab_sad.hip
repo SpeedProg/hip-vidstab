@@ -199,13 +199,40 @@ struct Buffer {
   }
 };
 
+// Page-locked host memory: the GPU reads it directly, without another copy by the driver.
+struct HostBuffer {
+  void* ptr = nullptr;
+  size_t cap = 0;
+  hipEvent_t sent = nullptr;  // the last upload from this buffer
+  bool grow(size_t need) {
+    if (!sent && hipEventCreate(&sent) != hipSuccess) { sent = nullptr; return false; }
+    if (need <= cap) return true;
+    if (ptr) (void)hipHostFree(ptr);
+    cap = 0;
+    if (hipHostMalloc(&ptr, need, 0) != hipSuccess) { ptr = nullptr; return false; }
+    cap = need;
+    return true;
+  }
+  void release() {
+    if (ptr) (void)hipHostFree(ptr);
+    if (sent) (void)hipEventDestroy(sent);
+    ptr = nullptr;
+    sent = nullptr;
+    cap = 0;
+  }
+};
+
+const size_t UPLOAD_BYTES = (size_t)16 << 20;  // per host buffer, unless one frame is larger
+
 struct State {
   hipStream_t stream = nullptr;
   int device = -1;
   Buffer raw, blur, tables, rows, sad;
+  HostBuffer upload[2];
   size_t bytes() const { return raw.cap + blur.cap + tables.cap + rows.cap + sad.cap; }
   void release() {
     for (Buffer* b : {&raw, &blur, &tables, &rows, &sad}) b->release();
+    for (HostBuffer& b : upload) b.release();
     if (stream) (void)hipStreamDestroy(stream);
     stream = nullptr;
     device = -1;
@@ -227,9 +254,27 @@ bool use_current_device() {
   }
   return true;
 }
+
+// Copy the frames to the device: one host buffer is filled while the other one is sent.
+hipError_t upload_frames(const unsigned char* const* frames, size_t count, size_t frame, unsigned char* target) {
+  size_t batch = UPLOAD_BYTES / frame ? UPLOAD_BYTES / frame : 1;
+  if (batch > count) batch = count;
+  for (size_t at = 0, turn = 0; at < count; at += batch, ++turn) {
+    HostBuffer& host = state.upload[turn % 2];
+    size_t n = count - at < batch ? count - at : batch;
+    if (!host.grow(batch * frame)) return hipErrorOutOfMemory;
+    hipError_t e = turn < 2 ? hipSuccess : hipEventSynchronize(host.sent);
+    if (e != hipSuccess) return e;
+    for (size_t i = 0; i < n; ++i) memcpy((unsigned char*)host.ptr + i * frame, frames[at + i], frame);
+    e = hipMemcpyAsync(target + at * frame, host.ptr, n * frame, hipMemcpyHostToDevice, state.stream);
+    if (e == hipSuccess) e = hipEventRecord(host.sent, state.stream);
+    if (e != hipSuccess) return e;
+  }
+  return hipSuccess;
+}
 }  // namespace
 
-// Free all device memory of this library.
+// Free all memory of this library.
 extern "C" void hip_release() {
   int device = 0;
   if (state.device < 0 || hipGetDevice(&device) != hipSuccess) return;
@@ -242,10 +287,10 @@ extern "C" void hip_release() {
 extern "C" size_t hip_cached_bytes() { return state.bytes(); }
 
 // Returns 0, -2 if device memory ran out, or another negative number.
-// frames: num_frames gray frames of W x H; pair p compares curr_idx[p] with prev_idx[p].
+// frames: num_frames pointers to gray frames of W x H without gaps; pair p compares curr_idx[p] with prev_idx[p].
 // out_stats: upload + compute ms, download ms.
 extern "C" int hip_process(
-    const void* frames, int num_frames, const int* curr_idx, const int* prev_idx,
+    const unsigned char* const* frames, int num_frames, const int* curr_idx, const int* prev_idx,
     const int* fx, const int* fy, const int* fsize,
     int* out_tx, int* out_ty, unsigned int* out_best, double* out_contrast,
     double* out_stats,
@@ -318,7 +363,7 @@ extern "C" int hip_process(
     failed(hipGetLastError(), code); } } while (0)
   (void)hipGetLastError();  // forget errors from before this call
   CHECK(hipEventRecord(e0, st), -210);
-  CHECK(hipMemcpyAsync(d_raw, frames, pixels, hipMemcpyHostToDevice, st), -211);
+  CHECK(upload_frames(frames, N, (size_t)W * (size_t)H, d_raw), -211);
   CHECK(hipMemcpyAsync((void*)d_table, table, table_ints * sizeof(int), hipMemcpyHostToDevice, st), -212);
   CHECK(hipMemsetAsync(d_tx, 0, 2 * rows * sizeof(int), st), -213);
   CHECK(hipMemsetAsync(d_best, 0xFF, rows * sizeof(unsigned int), st), -214);

@@ -17,7 +17,7 @@ struct dim3 {
 static dim3 blockIdx(0), blockDim(0), threadIdx(0);
 
 typedef void* hipStream_t;
-typedef int hipEvent_t;
+typedef void* hipEvent_t;
 enum hipError_t { hipSuccess = 0, hipErrorInvalidValue = 1, hipErrorOutOfMemory = 2 };
 enum { hipMemcpyHostToDevice, hipMemcpyDeviceToHost };
 
@@ -45,8 +45,11 @@ static hipError_t hipMalloc(void** p, size_t n) {
   return hipSuccess;
 }
 static hipError_t hipFree(void* p) { shim_buffers.erase(p); free(p); return hipSuccess; }
-static hipError_t hipEventCreate(hipEvent_t*) { return hipSuccess; }
-static hipError_t hipEventDestroy(hipEvent_t) { return hipSuccess; }
+static hipError_t hipHostMalloc(void** p, size_t n, unsigned) { *p = malloc(n); return hipSuccess; }
+static hipError_t hipHostFree(void* p) { free(p); return hipSuccess; }
+static hipError_t hipEventCreate(hipEvent_t* e) { *e = malloc(1); return hipSuccess; }
+static hipError_t hipEventSynchronize(hipEvent_t) { return hipSuccess; }
+static hipError_t hipEventDestroy(hipEvent_t e) { free(e); return hipSuccess; }
 static hipError_t hipEventRecord(hipEvent_t, hipStream_t) { return hipSuccess; }
 static hipError_t hipEventElapsedTime(float* ms, hipEvent_t, hipEvent_t) { *ms = 0; return hipSuccess; }
 static hipError_t hipMemcpyAsync(void* d, const void* s, size_t n, int, hipStream_t) { memcpy(d, s, n); return hipSuccess; }
