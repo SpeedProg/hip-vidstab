@@ -18,7 +18,7 @@ import ctypes
 import logging
 import os
 import threading
-import warnings
+from collections.abc import Iterator
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -71,19 +71,19 @@ _BACKEND_ENV = "HIP_VIDSTAB_BACKEND"
 _DEVICE_ENV = "HIP_VIDSTAB_DEVICE"
 
 _RT_LIB_NAMES = {
-    # (runtime lib candidates, meminfo fn, set-device fn)
+    # Runtime library and its functions. Only the version the kernel library is
+    # linked to: another one would be a second, separate runtime.
     "rocm": (
         (
-            "libamdhip64.so",
             "libamdhip64.so.7",
-            "/opt/rocm/lib/libamdhip64.so",
+            "/opt/rocm/lib/libamdhip64.so.7",
         ),
         "hipMemGetInfo",
         "hipSetDevice",
         "hipGetDeviceCount",
     ),
     "cuda": (
-        ("libcudart.so.12", "libcudart.so"),
+        ("libcudart.so.12",),
         "cudaMemGetInfo",
         "cudaSetDevice",
         "cudaGetDeviceCount",
@@ -375,14 +375,20 @@ def _declare(lib: Any) -> Any:
     return lib
 
 
-def _set_device(backend: str, dev_idx: int) -> None:
-    """Select the device on the calling thread (HIP/CUDA device state is
-    per-host-thread; called under _RUN_LOCK so concurrent callers agree)."""
+@contextlib.contextmanager
+def _on_device(backend: str, dev_idx: int) -> Iterator[None]:
+    """Select the device for this thread, then the previous one again: other
+    libraries such as PyTorch use the same setting."""
     rt, _meminfo, setdev = _load_runtime_lib(backend)
-    if rt is None:
+    previous = ctypes.c_int()
+    if rt is None or getattr(rt, setdev.replace("Set", "Get"))(ctypes.byref(previous)) != 0:
         raise _NoBackend(f"{backend} runtime vanished")
     if getattr(rt, setdev)(dev_idx) != 0:
         raise OSError(f"failed to select {backend} device {dev_idx}")
+    try:
+        yield
+    finally:
+        getattr(rt, setdev)(previous.value)
 
 
 def backend() -> str | None:
@@ -501,38 +507,28 @@ def _check_frames(pairs: list[tuple[np.ndarray, np.ndarray]]) -> None:
         raise ValueError(f"frames of {w}x{h} are too small to measure motion, use at least 70x70")
 
 
-def select_from_scores(
-    scores: list[float] | np.ndarray,
-    rows: int,
-    max_fields: int,
-    thresh: float = MIN_CONTRAST,
-) -> list[int]:
-    """Segmented contrast selection (vid.stab ``selectfields`` replica).
+def select_fields(contrast: np.ndarray, rows: int, max_fields: int) -> np.ndarray:
+    """Choose the fields of each pair (vid.stab ``selectfields`` replica).
 
-    Splits fields into rows+1 contiguous segments, takes the best
-    max_fields//numsegms per segment above threshold, then fills the
-    remainder globally. Deterministic (no RNG); ties keep the earlier field.
+    Takes contrasts of shape (pairs, fields) and returns a mask of that shape.
+    Splits the fields into rows+1 contiguous segments, takes the best
+    max_fields//(rows+1) of each, then the best of the rest. Fields below
+    MIN_CONTRAST are never used, ties go to the earlier field.
     """
-    scored = [(c if c >= thresh else 0.0, idx) for idx, c in enumerate(scores)]
-    numsegms = rows + 1
-    segmlen = len(scored) // numsegms + 1
-    picked: list[int] = []
-    picked_set: set[int] = set()
-    per_seg = max_fields // numsegms
-    for s in range(numsegms):
-        seg_sorted = sorted(scored[s * segmlen : (s + 1) * segmlen], key=lambda t: t[0], reverse=True)
-        for c, idx in seg_sorted[:per_seg]:
-            if c > 0 and idx not in picked_set:
-                picked.append(idx)
-                picked_set.add(idx)
-    if len(picked) < max_fields:
-        for c, idx in sorted(scored, key=lambda t: t[0], reverse=True):
-            if len(picked) >= max_fields:
-                break
-            if c > 0 and idx not in picked_set:
-                picked.append(idx)
-                picked_set.add(idx)
-    return sorted(picked)  # first-seen / index order: deterministic
+    score = np.where(contrast >= MIN_CONTRAST, contrast, 0.0)
+    used = np.zeros(score.shape, dtype=bool)
+    segments = rows + 1
+    length = score.shape[1] // segments + 1
+    for start in range(0, score.shape[1], length):
+        best = np.argsort(-score[:, start : start + length], axis=1, kind="stable")
+        np.put_along_axis(used, start + best[:, : max_fields // segments], True, axis=1)
+    used &= score > 0
+    rest = np.where(used, 0.0, score)
+    order = np.argsort(-rest, axis=1, kind="stable")
+    missing = max_fields - used.sum(axis=1, keepdims=True)
+    fill = np.zeros(score.shape, dtype=bool)
+    np.put_along_axis(fill, order, np.arange(score.shape[1]) < missing, axis=1)
+    return used | (fill & (rest > 0))
 
 
 # --- Pipeline ------------------------------------------------------------------
@@ -551,12 +547,13 @@ def _process_chunk(pairs: list[tuple[np.ndarray, np.ndarray]], lib: Any) -> dict
     fields = np.asarray(geo["fields"], dtype=np.int32)
 
     # Consecutive pairs share frames: upload and blur each one only once.
-    slots: dict[int, int] = {}
+    # Compare memory, not objects: video[i] is a new object every time.
+    slots: dict[tuple, int] = {}
     frames: list[np.ndarray] = []
     index = np.empty((2, P), dtype=np.int32)
     for p, pair in enumerate(pairs):
         for side, frame in enumerate(pair):
-            slot = slots.setdefault(id(frame), len(frames))
+            slot = slots.setdefault((frame.ctypes.data, frame.strides), len(frames))
             if slot == len(frames):
                 frames.append(frame)
             index[side, p] = slot
@@ -598,16 +595,14 @@ def _process_chunk(pairs: list[tuple[np.ndarray, np.ndarray]], lib: Any) -> dict
     # Like vid.stab, drop matches at the search limit: the real motion may be larger.
     limit = geo["max_shift"]
     good = (best < MAX_MATCH * fs.astype(np.int64) ** 2) & (np.abs(tx) < limit) & (np.abs(ty) < limit)
-    used = np.zeros((P, F), dtype=bool)
-    for p in range(P):
-        used[p, select_from_scores(contrast[p].tolist(), geo["rows"], geo["max_fields"])] = True
-    used &= good
+    used = select_fields(contrast, geo["rows"], geo["max_fields"]) & good
     counts = used.sum(axis=1)
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", RuntimeWarning)  # pairs without a usable field
-        med_x = np.nanmedian(np.where(used, tx, np.nan), axis=1)
-        med_y = np.nanmedian(np.where(used, ty, np.nan), axis=1)
-    vectors = [(float(med_x[p]), float(med_y[p]), 0.0, int(counts[p])) if counts[p] else None for p in range(P)]
+    found = np.flatnonzero(counts)
+    vectors: list[tuple[float, float, float, int] | None] = [None] * P
+    if len(found):
+        dx, dy = (np.nanmedian(np.where(used, t, np.nan)[found], axis=1).tolist() for t in (tx, ty))
+        for p, x, y in zip(found.tolist(), dx, dy, strict=True):
+            vectors[p] = (x, y, 0.0, int(counts[p]))
     return {"vectors": vectors, "stats": stats.tolist()}
 
 
@@ -616,8 +611,8 @@ def run(pairs: list[tuple[np.ndarray, np.ndarray]], verbose: bool = False) -> di
 
     Args:
         pairs: (current, previous) grayscale uint8 frames, all of one size.
-            Pass the same array object where pairs share a frame: it is then
-            uploaded only once.
+            A frame that several pairs share is uploaded only once, if it is
+            the same memory (no copy).
         verbose: log the timing of each batch
 
     Returns:
@@ -633,25 +628,31 @@ def run(pairs: list[tuple[np.ndarray, np.ndarray]], verbose: bool = False) -> di
 
     with _RUN_LOCK:
         lib, backend, dev_idx = _load_library()
-        _set_device(backend, dev_idx)
-        batch = calculate_optimal_batch_size(
-            pairs[0][0].shape, max_pairs=len(pairs), reusable_bytes=lib.hip_cached_bytes()
-        )
-        vectors: list = []
-        stats = [0.0, 0.0]
-        while len(vectors) < len(pairs):
-            chunk = pairs[len(vectors) : len(vectors) + batch]
-            try:
-                result = _process_chunk(chunk, lib)
-            except _OutOfMemory:
-                # Other programs use the GPU too: free everything, try less.
-                lib.hip_release()
+        with _on_device(backend, dev_idx):
+            return _run_batches(pairs, lib, verbose)
+
+
+def _run_batches(pairs: list[tuple[np.ndarray, np.ndarray]], lib: Any, verbose: bool) -> dict:
+    batch = calculate_optimal_batch_size(pairs[0][0].shape, max_pairs=len(pairs), reusable_bytes=lib.hip_cached_bytes())
+    vectors: list = []
+    stats = [0.0, 0.0]
+    emptied = False
+    while len(vectors) < len(pairs):
+        chunk = pairs[len(vectors) : len(vectors) + batch]
+        try:
+            result = _process_chunk(chunk, lib)
+        except _OutOfMemory:
+            # Buffers of earlier calls may be in the way: free them first. After
+            # that, other programs are using the GPU: try less.
+            lib.hip_release()
+            if emptied:
                 if len(chunk) == 1:
                     raise
                 batch = (len(chunk) + 1) // 2
-                continue
-            if verbose:
-                logger.info("%d pairs: compute %.0f ms, download %.0f ms", len(chunk), *result["stats"])
-            vectors += result["vectors"]
-            stats = [a + b for a, b in zip(stats, result["stats"], strict=True)]
-        return {"vectors": vectors, "stats": stats}
+            emptied = True
+            continue
+        if verbose:
+            logger.info("%d pairs: compute %.0f ms, download %.0f ms", len(chunk), *result["stats"])
+        vectors += result["vectors"]
+        stats = [a + b for a, b in zip(stats, result["stats"], strict=True)]
+    return {"vectors": vectors, "stats": stats}

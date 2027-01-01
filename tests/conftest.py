@@ -1,5 +1,6 @@
 """The kernels compiled for the CPU, so that they can be tested without a GPU."""
 
+import contextlib
 import ctypes
 import shutil
 import subprocess
@@ -37,7 +38,7 @@ def cpu_lib(_cpu_build):
 def on_cpu(cpu_lib, monkeypatch):
     """run() with the CPU build and no limit from the free memory."""
     monkeypatch.setattr(P, "_load_library", lambda: (cpu_lib, "cpu", 0))
-    monkeypatch.setattr(P, "_set_device", lambda *_: None)
+    monkeypatch.setattr(P, "_on_device", lambda *_: contextlib.nullcontext())
 
     def no_gpu():
         raise P._NoBackend("test")

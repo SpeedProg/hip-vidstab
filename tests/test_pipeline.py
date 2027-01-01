@@ -31,6 +31,17 @@ def _pairs(frames):
     return [(frames[i], frames[i - 1]) for i in range(1, len(frames))]
 
 
+def _plain_selection(contrasts, rows, max_fields):
+    scored = [(c if c >= P.MIN_CONTRAST else 0.0, i) for i, c in enumerate(contrasts)]
+    length = len(scored) // (rows + 1) + 1
+    picked = []
+    for s in range(rows + 1):
+        segment = sorted(scored[s * length : (s + 1) * length], key=lambda t: -t[0])
+        picked += [i for c, i in segment[: max_fields // (rows + 1)] if c > 0]
+    rest = [i for c, i in sorted(scored, key=lambda t: -t[0]) if c > 0 and i not in picked]
+    return sorted(picked + rest[: max_fields - len(picked)])
+
+
 def _plain(curr, prev):
     """The same measurement written directly in NumPy."""
     h, w = curr.shape
@@ -62,7 +73,7 @@ def _plain(curr, prev):
         shifts.append((bx, by))
         matches.append(best / size**2)
         contrasts.append((patch.max() - patch.min()) / (patch.max() + patch.min() + 0.1))
-    picked = P.select_from_scores(contrasts, geo["rows"], geo["max_fields"])
+    picked = _plain_selection(contrasts, geo["rows"], geo["max_fields"])
     used = [shifts[i] for i in picked if matches[i] < P.MAX_MATCH and max(map(abs, shifts[i])) < ms]
     return (*np.median(used, axis=0).tolist(), 0.0, len(used)) if used else None
 
@@ -110,12 +121,56 @@ def test_a_full_gpu_gets_smaller_batches(on_cpu):
     whole = P.run(_pairs(frames))["vectors"]
     on_cpu.hip_release()
     limit = ctypes.c_size_t.in_dll(on_cpu, "shim_memory_limit")
-    limit.value = 3 * 120 * 160  # room for three frames
+    limit.value = 300_000  # not enough for all five pairs
     assert P.run(_pairs(frames))["vectors"] == whole
     limit.value = 100
     on_cpu.hip_release()
     with pytest.raises(RuntimeError, match="memory"):
         P.run(_pairs(frames))
+
+
+def test_old_buffers_are_freed_before_giving_up(on_cpu):
+    pairs = _pairs(_pan(np.random.default_rng(5), 120, 160, [(2, 1)]))
+    whole = P.run(pairs)["vectors"]
+    on_cpu.hip_release()
+    small = _pairs(_pan(np.random.default_rng(5), 70, 70, [(1, 0)] * 30))
+    P.run(small)
+    limit = ctypes.c_size_t.in_dll(on_cpu, "shim_memory_limit")
+    limit.value = on_cpu.hip_cached_bytes() + 10
+    assert P.run(pairs)["vectors"] == whole
+
+
+def test_no_memory_for_a_launch_gets_smaller_batches(on_cpu):
+    pairs = _pairs(_pan(np.random.default_rng(5), 120, 160, [(2, 1), (-4, 3)]))
+    whole = P.run(pairs)["vectors"]
+    ctypes.c_int.in_dll(on_cpu, "shim_fail_launch").value = 2
+    assert P.run(pairs)["vectors"] == whole
+
+
+def test_rows_of_one_array_are_uploaded_once(on_cpu, monkeypatch):
+    video = np.stack(_pan(np.random.default_rng(5), 120, 160, [(2, 1), (-4, 3), (0, 5)]))
+    uploaded = []
+    stack = np.stack
+    monkeypatch.setattr(P.np, "stack", lambda frames: uploaded.append(len(frames)) or stack(frames))
+    found = P.run([(video[i], video[i - 1]) for i in range(1, 4)])["vectors"]
+    assert uploaded == [4]
+    assert [v[:2] for v in found] == [(2.0, 1.0), (-4.0, 3.0), (0.0, 5.0)]
+
+
+def test_views_with_the_same_start_are_different_frames(on_cpu):
+    picture = _pan(np.random.default_rng(5), 120, 120, [])[0]
+    pair = (picture, picture.T)
+    assert P.run([pair])["vectors"] == P.run([(picture.copy(), picture.T.copy())])["vectors"]
+
+
+def test_selection_matches_a_plain_version():
+    rng = np.random.default_rng(2)
+    for rows, cols in [(3, 3), (5, 11), (11, 5), (4, 7)]:
+        fields = rows * cols
+        contrast = np.round(rng.random((200, fields)) * rng.random((200, 1)), 1)  # many ties and weak fields
+        mask = P.select_fields(contrast, rows, P.ACCURACY * fields // 15)
+        for row, used in zip(contrast, mask, strict=True):
+            assert np.flatnonzero(used).tolist() == _plain_selection(row, rows, P.ACCURACY * fields // 15)
 
 
 def test_a_failed_launch_is_an_error(on_cpu):
@@ -181,3 +236,21 @@ def test_the_gpu_gives_exactly_the_cpu_result(cpu_lib, h, w):
     frames = _pan(rng, h, w, rng.integers(-20, 21, (24, 2)))
     frames = [np.clip(f + rng.normal(0, 8, f.shape), 0, 255).astype(np.uint8) for f in frames]
     assert P.run(_pairs(frames))["vectors"] == P._process_chunk(_pairs(frames), cpu_lib)["vectors"]
+
+
+def test_run_keeps_the_callers_device(monkeypatch):
+    calls = []
+
+    class Runtime:
+        def hipGetDevice(self, out):
+            out._obj.value = 3
+            return 0
+
+        def hipSetDevice(self, index):
+            calls.append(index)
+            return 0
+
+    monkeypatch.setattr(P, "_load_runtime_lib", lambda _: (Runtime(), "hipMemGetInfo", "hipSetDevice"))
+    with pytest.raises(RuntimeError), P._on_device("rocm", 1):
+        raise RuntimeError
+    assert calls == [1, 3]

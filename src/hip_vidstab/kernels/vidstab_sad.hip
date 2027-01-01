@@ -291,10 +291,13 @@ extern "C" int hip_process(
   if (hipEventCreate(&e2) != hipSuccess) { (void)hipEventDestroy(e0); (void)hipEventDestroy(e1); free(table); return -203; }
   int rc = 0;
   auto groups = [&](size_t threads) { return dim3((unsigned int)((threads + block - 1) / block)); };
-#define CHECK(call, code) do { if (rc == 0 && (call) != hipSuccess) rc = (code); } while (0)
+  auto failed = [&](hipError_t e, int code) {
+    if (rc == 0 && e != hipSuccess) rc = e == hipErrorOutOfMemory ? OOM : code;
+  };
+#define CHECK(call, code) do { if (rc == 0) failed(call, code); } while (0)
 #define LAUNCH(code, kernel, threads, ...) do { if (rc == 0) { \
     hipLaunchKernelGGL(kernel, groups(threads), dim3(block), 0, st, __VA_ARGS__); \
-    if (hipGetLastError() != hipSuccess) rc = (code); } } while (0)
+    failed(hipGetLastError(), code); } } while (0)
   (void)hipGetLastError();  // forget errors from before this call
   CHECK(hipEventRecord(e0, st), -210);
   CHECK(hipMemcpyAsync(d_raw, frames, pixels, hipMemcpyHostToDevice, st), -211);
@@ -315,8 +318,7 @@ extern "C" int hip_process(
   CHECK(hipMemcpyAsync(out_contrast, d_contrast, rows * sizeof(double), hipMemcpyDeviceToHost, st), -234);
   CHECK(hipEventRecord(e2, st), -235);
   // Always wait: queued copies still use the host buffers, also after an error.
-  hipError_t done = hipStreamSynchronize(st);
-  CHECK(done, done == hipErrorOutOfMemory ? OOM : -240);
+  failed(hipStreamSynchronize(st), -240);
 #undef CHECK
 #undef LAUNCH
   float compute = 0, download = 0;

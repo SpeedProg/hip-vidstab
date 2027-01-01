@@ -38,6 +38,8 @@ for vector in run(pairs)["vectors"]:
 
 - **Range:** motion up to about 1/7 of the shorter side can be measured (38 px at 480x276). Scale frames down to measure
   faster: the work grows quickly with the size.
+- **Speed:** pairs that share a frame should use the same array (or `video[i]` of one 3D array), not copies. It is then
+  uploaded only once.
 - **Precision:** each field gives whole pixels. The vector is the median of the fields.
 - **Memory:** long lists are split to fit the free GPU memory, and batches get smaller if it runs out. The buffers stay
   allocated until the process ends.
