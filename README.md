@@ -71,6 +71,22 @@ Measured with version 0.1.2 on 30 real clips scaled to a height of 276 px. Both 
 With known motion (a window moved over still pictures, 480 pairs, up to 38 px), both found the exact shift every time.
 Beyond the search range, both are unreliable.
 
+## Speed
+
+Median time in ms for a list of pairs, version 0.1.2 on an RX 7900 XT, ffmpeg on a Ryzen 9 5950X (16 cores):
+
+| Frames | Pairs | Camera | hip-vidstab | vidstabdetect | |
+|---|---|---|---|---|---|
+| 480x276 | 60 | calm | 3.7 | 77 | 21x |
+| 480x276 | 60 | shaky | 3.7 | 74 | 20x |
+| 480x276 | 4000 | calm | 121 | 2711 | 22x |
+| 480x276 | 4000 | shaky | 126 | 2555 | 20x |
+| 1920x1080 | 240 | calm | 110 | 2676 | 24x |
+| 1920x1080 | 240 | shaky | 168 | 2783 | 17x |
+
+The frames were generated and already decoded. The ffmpeg times include starting the program and reading the raw frames from
+a file. The first call in a process takes longer, because it starts the GPU.
+
 ## Tested hardware
 
 | GPU | State |
@@ -102,13 +118,13 @@ version. With a GPU, they also check that it gives exactly the same results.
 
 Every frame is box-blurred (7x7). Each field of the current frame is compared with the previous frame (sum of absolute
 differences), first on a grid with 6 px steps, then around the best match with 3 px and 1 px steps. The fields with the most
-contrast are used, spread over the picture, and the result is the median of their shifts.
+contrast are used, spread over the picture, and the result is the median of their shifts. A position is given up as soon as
+it is worse than no movement, which does not change the result.
 
 Differences to vid.stab:
 
 - no second pass with small fields, and no fit of rotation and zoom
 - matches with a mean difference of 8 or more are dropped
-- every position is fully compared. vid.stab stops early when a position cannot win, which gives the same result
 - a fixed setting: accuracy 12, contrast 0.2, step 6
 
 ## License
