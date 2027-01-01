@@ -14,6 +14,11 @@ struct dim3 {
   unsigned int x;
   dim3(unsigned int v) : x(v) {}
 };
+static unsigned int atomicMin(unsigned int* p, unsigned int v) {
+  unsigned int old = *p;
+  if (v < old) *p = v;
+  return old;
+}
 static dim3 blockIdx(0), blockDim(0), threadIdx(0);
 
 typedef void* hipStream_t;

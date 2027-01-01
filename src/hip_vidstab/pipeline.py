@@ -48,7 +48,6 @@ STEP_SIZE = 6  # coarse search step (stepsize)
 ACCURACY = 12  # share of the fields that is used, in 15ths (accuracy)
 MIN_CONTRAST = 0.20  # fields below this contrast are ignored (mincontrast)
 MAX_MATCH = 8.0  # mean absolute difference above which a match is rejected
-BLUR_RADIUS = 3  # box blur of 7x7
 
 # Upper limit of pairs per GPU call; free memory usually sets a lower one
 MAX_BATCH_SIZE = 50000
@@ -367,7 +366,7 @@ def _declare(lib: Any) -> Any:
     """Declare the functions of a kernel library."""
     pointer, integer = ctypes.c_void_p, ctypes.c_int
     lib.hip_process.restype = integer
-    lib.hip_process.argtypes = [pointer, integer] + [pointer] * 10 + [integer] * 7 + [ctypes.c_double]
+    lib.hip_process.argtypes = [pointer, integer] + [pointer] * 10 + [integer] * 6 + [ctypes.c_double]
     lib.hip_cached_bytes.restype = ctypes.c_size_t
     lib.hip_cached_bytes.argtypes = []
     lib.hip_release.restype = None
@@ -590,7 +589,6 @@ def _process_chunk(pairs: list[tuple[np.ndarray, np.ndarray]], lib: Any) -> dict
         h,
         geo["max_shift"],
         STEP_SIZE,
-        BLUR_RADIUS,
         P,
         F,
         MIN_CONTRAST,

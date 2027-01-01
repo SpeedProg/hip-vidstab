@@ -119,35 +119,56 @@ __global__ void win_kernel(
 // Motion is estimated on box-blurred frames, like vid.stab (integer
 // round-half-up, reflect101 borders like cv2).
 
-__global__ void blur_kernel(
-    const unsigned char* src_all, unsigned char* dst_all,
-    int W, int H, int num_frames, int radius) {
+// One thread blurs BLUR_RUN pixels of a row: it adds up the columns around
+// them first, and then slides over these sums.
+const int BLUR_RUN = 8;
+const int BLUR_RADIUS = 3;
+
+__device__ inline int reflect(int v, int size) { return v < 0 ? -v : (v >= size ? 2 * size - v - 2 : v); }
+
+__global__ void blur_kernel(const unsigned char* src_all, unsigned char* dst_all, int W, int H, int num_frames) {
+  const int R = BLUR_RADIUS, K = 2 * R + 1;
   long long gid = (long long)blockIdx.x * blockDim.x + threadIdx.x;
-  size_t frame = (size_t)W * (size_t)H;
-  if (gid >= (long long)(num_frames * frame)) return;
-  const unsigned char* src = src_all + (size_t)(gid / frame) * frame;
-  int rem = (int)(gid % frame);
-  int y = rem / W, x = rem % W;
-  int K = 2 * radius + 1;
-  unsigned int sum = 0;
-  // radius 3: the 7 bytes of a row are two packed loads, unless they touch the left or right border
-  bool packed = radius == 3 && x >= 3 && x + 4 < W;
-  for (int dy = -radius; dy <= radius; ++dy) {
-    int yy = y + dy;
-    if (yy < 0) yy = -yy; else if (yy >= H) yy = 2 * H - yy - 2;
-    const unsigned char* row = src + (size_t)yy * W;
-    if (packed) {
-      sum = sad4(load4(row + x - 3), 0u, sum);
-      sum = sad4(load4(row + x + 1) & 0x00FFFFFFu, 0u, sum);
-      continue;
+  int runs = (W + BLUR_RUN - 1) / BLUR_RUN;
+  if (gid >= (long long)num_frames * H * runs) return;
+  size_t offset = (size_t)(gid / ((long long)H * runs)) * W * H;
+  int rem = (int)(gid % ((long long)H * runs));
+  int y = rem / runs, x = rem % runs * BLUR_RUN;
+  const unsigned char* src = src_all + offset;
+  unsigned char* dst = dst_all + offset + (size_t)y * W + x;
+  unsigned int column[16];  // of x - R and the following
+  if (x >= R && x - R + 16 <= W) {
+    unsigned int even[4] = {0, 0, 0, 0}, odd[4] = {0, 0, 0, 0};  // two 16-bit sums each
+    for (int dy = -R; dy <= R; ++dy) {
+      Bytes16 v = load16(src + (size_t)reflect(y + dy, H) * W + x - R);
+      for (int i = 0; i < 4; ++i) {
+        even[i] += v.w[i] & 0x00FF00FFu;
+        odd[i] += (v.w[i] >> 8) & 0x00FF00FFu;
+      }
     }
-    for (int dx = -radius; dx <= radius; ++dx) {
-      int xx = x + dx;
-      if (xx < 0) xx = -xx; else if (xx >= W) xx = 2 * W - xx - 2;
-      sum += row[xx];
+    for (int i = 0; i < 4; ++i) {
+      column[4 * i] = even[i] & 0xFFFFu;
+      column[4 * i + 1] = odd[i] & 0xFFFFu;
+      column[4 * i + 2] = even[i] >> 16;
+      column[4 * i + 3] = odd[i] >> 16;
+    }
+  } else {
+    for (int i = 0; i < BLUR_RUN + 2 * R; ++i) {
+      column[i] = 0;
+      if (x + i - R >= W + R) continue;
+      for (int dy = -R; dy <= R; ++dy) column[i] += src[(size_t)reflect(y + dy, H) * W + reflect(x + i - R, W)];
     }
   }
-  dst_all[gid] = (unsigned char)((sum + K * K / 2) / (K * K));
+  unsigned int sum = 0;
+  for (int i = 0; i < K - 1; ++i) sum += column[i];
+  unsigned char out[BLUR_RUN];
+  for (int i = 0; i < BLUR_RUN; ++i) {
+    sum += column[i + K - 1];
+    out[i] = (unsigned char)((sum + K * K / 2) / (K * K));
+    sum -= column[i];
+  }
+  if (x + BLUR_RUN <= W) memcpy(dst, out, BLUR_RUN);
+  else for (int i = 0; x + i < W; ++i) dst[i] = out[i];
 }
 
 // Michelson contrast of each field of the current frame.
@@ -294,7 +315,7 @@ extern "C" int hip_process(
     const int* fx, const int* fy, const int* fsize,
     int* out_tx, int* out_ty, unsigned int* out_best, double* out_contrast,
     double* out_stats,
-    int W, int H, int ms, int step_coarse, int blur_radius,
+    int W, int H, int ms, int step_coarse,
     int num_pairs, int num_fields, double min_contrast) {
   const int OOM = -2;
   const int block = 256;
@@ -367,7 +388,7 @@ extern "C" int hip_process(
   CHECK(hipMemcpyAsync((void*)d_table, table, table_ints * sizeof(int), hipMemcpyHostToDevice, st), -212);
   CHECK(hipMemsetAsync(d_tx, 0, 2 * rows * sizeof(int), st), -213);
   CHECK(hipMemsetAsync(d_best, 0xFF, rows * sizeof(unsigned int), st), -214);
-  LAUNCH(-220, blur_kernel, pixels, d_raw, d_blur, W, H, num_frames, blur_radius);
+  LAUNCH(-220, blur_kernel, N * H * ((W + BLUR_RUN - 1) / BLUR_RUN), d_raw, d_blur, W, H, num_frames);
   LAUNCH(-227, contrast_kernel, rows, d_blur, d_curr, d_fx, d_fy, d_fs, d_contrast, W, H, num_pairs, num_fields);
   // The error at the center limits the coarse round.
   LAUNCH(-215, sad_kernel, rows, d_blur, d_curr, d_prev, d_fx, d_fy, d_fs,

@@ -78,7 +78,7 @@ def _plain(curr, prev):
     return (*np.median(used, axis=0).tolist(), 0.0, len(used)) if used else None
 
 
-@pytest.mark.parametrize(("h", "w"), [(70, 70), (120, 161), (150, 97)])
+@pytest.mark.parametrize(("h", "w"), [(70, 70), (120, 161), (150, 97), (71, 203), (276, 480)])
 def test_matches_a_plain_numpy_version(on_cpu, h, w):
     rng = np.random.default_rng(3)
     frames = _pan(rng, h, w, rng.integers(-18, 19, (5, 2)))
