@@ -1,3 +1,5 @@
-# Source distribution carries sources, not prebuilt binaries (those ship
-# in the platform wheels built per flavor/arch matrix).
-global-exclude *.so
+# The source archive has the sources and tests, but no compiled libraries.
+graft tests
+graft docker
+include build_wheel.sh src/hip_vidstab/kernels/build.sh
+global-exclude *.so *.pyc

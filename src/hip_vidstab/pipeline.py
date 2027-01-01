@@ -1,35 +1,14 @@
-"""Batched HIP SAD pipeline for camera-jitter measurement (production).
+"""Batched GPU motion measurement between frames.
 
-How it works:
+Each call uploads every distinct frame once, blurs it, compares all fields of
+all pairs at all search positions, and downloads only the best shift, its
+error and the contrast per field (``hip_process`` in
+``kernels/vidstab_sad.hip``). Field selection and medians run on the CPU.
 
-- device blur -> SAD on ALL fields -> fused Michelson contrast ->
-  per-row winners, one host call per chunk (``hip_process`` in
-  ``kernels/vidstab_sad.hip``);
-- cross-pair batching: all (pair x field x candidate) SADs of a chunk run in
-  ~5 launches; the full SAD matrix never leaves the device (winners D2H are
-  15KB for 2000 pairs);
-- persistent grow-on-demand device buffers, pinned/async host transfers,
-  kernel library loaded once per process (cached ``_load_library``);
-- VRAM-derived chunk size: 85% of free VRAM, 1024-pair floor, 50k ceiling
-  (auto-only — no user-facing knobs).
-
-Search semantics mirror the vid.stab reference (``motiondetect.c``): integer
-SAD, step-6 coarse lattice with the (0,0) seed prepended explicitly, strict-<
-winner scan, step-halving refine around the winner. Aggregation is left to
-the engine so scores stay comparable with the ffmpeg ``vidstab`` engine.
-
-Known deviations vs vid.stab (measured, user-approved tolerance ±0.5px /
-±2 stability): no early-exit (SPMD), refine-around-winner instead of a
-separate small-field set, no mean-match gating, no transform fitting.
-
-Loader-order constraint: ``libvidstab_sad_hip.so`` binds against the first
-``libhsa-runtime64.so.1`` in the process. Torch bundles an HSA without the
-``hsa_amd_vmem_export_fabric_handle@ROCR_1`` symbol the SDK HIP runtime
-needs, so a torch-first process cannot load the .so — in the grading path the
-face backend (onnxruntime-rocm) loads the correct SDK runtime before the
-engine constructs, so this only bites torch-first processes without ORT in
-between. ``hip_available`` reports the failure; callers fall back to
-vidstab/cv2.
+The search follows vid.stab (``motiondetect.c``): integer SAD on box-blurred
+frames, a coarse lattice with step 6 that starts at (0,0), then two refine
+rounds around the best match. Matches at the search limit are discarded.
+See README.md for the deliberate differences.
 """
 
 from __future__ import annotations
@@ -37,8 +16,9 @@ from __future__ import annotations
 import contextlib
 import ctypes
 import logging
+import os
 import threading
-import time
+import warnings
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -59,48 +39,37 @@ __all__ = [
 
 # Bump when the pipeline's numerics or contract change (consumers mirror
 # this in their metric-version discipline).
-PIPELINE_VERSION = 1
+PIPELINE_VERSION = 2
 
-__version__ = "0.1.1"
+__version__ = "0.1.2"
 
-# --- Constants (mirror the engine contract / vid.stab reference) ---
-STEP_SIZE = 6  # coarse search step (vid.stab stepsize)
-ACCURACY = 12  # field-selection budget param (VidStabJitterEngine.ACCURACY)
-MIN_CONTRAST = 0.20  # field selection threshold (VidStabJitterEngine.MIN_CONTRAST)
-MAX_MATCH = 8.0  # mean-abs-diff acceptance bound (VidStabJitterEngine.MAX_MATCH)
-BLUR_RADIUS = 3  # box-blur radius; ksize 7 == vid.stab stepSize 6 odd-ified
+# --- Constants (vid.stab's names in brackets) ---
+STEP_SIZE = 6  # coarse search step (stepsize)
+ACCURACY = 12  # share of the fields that is used, in 15ths (accuracy)
+MIN_CONTRAST = 0.20  # fields below this contrast are ignored (mincontrast)
+MAX_MATCH = 8.0  # mean absolute difference above which a match is rejected
+BLUR_RADIUS = 3  # box blur of 7x7
 
-# VRAM-based batch sizing (empirically measured at 480x276)
-VRAM_PER_PAIR_MB = 0.55
-MIN_BATCH_SIZE = 1024
+# Upper limit of pairs per GPU call; free memory usually sets a lower one
 MAX_BATCH_SIZE = 50000
+# HIP counts the threads of one launch in 32 bits
+MAX_THREADS = 2**31 - 1
+_OUT_OF_MEMORY = -2  # return code of hip_process
 
 _KERNEL_DIR = Path(__file__).parent / "kernels"
 _LIB_DIR = _KERNEL_DIR / "lib"
 
-# Prebuilt flavor libraries (universal wheel ships both; the probe below
-# picks AMD first, then NVIDIA — never both, never ffmpeg: absence of a
-# usable GPU backend is reported so the caller can fall back).
+# Kernel libraries. The wheel contains only the one for ROCm.
 _ROCM_LIB = _LIB_DIR / "rocm" / "libvidstab_sad_hip.so"
 _CUDA_LIB = _LIB_DIR / "cuda" / "libvidstab_sad_hip.so"
 
-# Backend selection: HIP_VIDSTAB_BACKEND=auto|rocm|cuda (default auto).
-# Device selection: HIP_VIDSTAB_DEVICE=<index>|pci:<bus-id>|uuid:<id>
-# (default: index 0 of the selected backend). Indices are post-mask
-# ordinals, exactly like
-# PyTorch/ORT (HIP_VISIBLE_DEVICES / CUDA_VISIBLE_DEVICES are honored
-# automatically — enumeration only ever sees visible devices). pci: bus ids
-# are stable across reboots/driver updates where indices can shuffle;
-# both 4-hex and 8-hex domain forms match. UUID users: mask to one device
-# via CUDA_VISIBLE_DEVICES=<uuid> and use index 0 (documented recipe).
-# Env always wins (containers/ops override); a UI picker stores these same
-# keys. Explicit bad specs fail loudly with the device list; auto mode
-# falls through silently to the next flavor, then to caller fallback.
+# HIP_VIDSTAB_BACKEND=auto|rocm|cuda (default auto: AMD first)
+# HIP_VIDSTAB_DEVICE=<index>|pci:<bus-id>|uuid:<id> (default: index 0)
+# Indices count the visible devices, as in PyTorch: HIP_VISIBLE_DEVICES and
+# CUDA_VISIBLE_DEVICES apply. A device that does not exist is an error.
 _BACKEND_ENV = "HIP_VIDSTAB_BACKEND"
 _DEVICE_ENV = "HIP_VIDSTAB_DEVICE"
 
-# Windows-compatible: same ctypes code, OS-aware lib filenames only.
-# No POSIX paths, no CLI tools, no fork/dlopen specifics in this layer.
 _RT_LIB_NAMES = {
     # (runtime lib candidates, meminfo fn, set-device fn)
     "rocm": (
@@ -121,16 +90,9 @@ _RT_LIB_NAMES = {
     ),
 }
 
-# Serializes all native calls AND VRAM sizing in this process. The kernel
-# library keeps process-global device buffers on one shared stream
-# (HipState in vidstab_sad.hip — single-threaded by design), so concurrent
-# hip_process calls silently corrupt each other; concurrent VRAM queries
-# would also overcommit the same free pool. RLock: run() calls into
-# _load_library() while holding it. Held across whole run() calls (sizing +
-# all chunks): the CPU-side selection inside is ms-scale at grading sizes,
-# so finer-grained locking would save nothing. Everything else in the
-# grading pipeline (decode, face, flow, OCR, assembly) still overlaps
-# across threads; only the physically-unshareable GPU section serializes.
+# Serializes all native calls and the memory sizing: the kernel library keeps
+# its device buffers and stream process-wide. RLock, because run() calls
+# _load_library() while holding it.
 _RUN_LOCK = threading.RLock()
 
 
@@ -142,36 +104,9 @@ class _BadDeviceSpec(ValueError):
     """Explicit HIP_VIDSTAB_DEVICE selects nothing. Carries the device list."""
 
 
-# Device enumeration without version-fragile struct declarations.
-# hipDeviceProp_t / cudaDeviceProp_t change size and field offsets across
-# runtime versions (totalGlobalMem moved 256 -> 288 when uuid/luid were
-# inserted; measured 1472 bytes total on HIP 7.14), so declaring them in
-# ctypes is a heap-overflow / silent-misread hazard for a prebuilt wheel
-# running against arbitrary user runtimes. Query every field through its
-# own stable API instead:
-#   name: hipDeviceGetName (ROCm; falls back to "unknown" where absent),
-#         NVML nvmlDeviceGetName (CUDA; driver-bundled, struct-free)
-#   vram: per-device memGetInfo total — attribute getters return int and
-#         cannot carry >2GB. setDevice is per-host-thread, so the scan
-#         saves + restores the calling thread's device.
-#   bus:  hipDeviceGetPCIBusId / cudaDeviceGetPCIBusId (or NVML pci info)
-# All of these exist on Linux and Windows HIP/CUDA runtimes. Deeper fields
-# (arch names) differ per version, so arch matching stays out of scope v1.
+# The device property structs change between runtime versions, so every field
+# is queried through its own stable function instead.
 _NAME_BUF_BYTES = 256
-
-
-def _nvml_lib():
-    """NVML handle for NVIDIA enumeration (driver-bundled, Linux + Windows)."""
-    for candidate in ("libnvidia-ml.so.1", "nvml.dll"):
-        try:
-            lib = ctypes.CDLL(candidate)
-            lib.nvmlInit.restype = ctypes.c_int
-            lib.nvmlInit.argtypes = []
-            if lib.nvmlInit() == 0:
-                return lib
-        except OSError:
-            continue
-    return None
 
 
 def _load_runtime_lib(backend: str):
@@ -183,7 +118,7 @@ def _load_runtime_lib(backend: str):
             getattr(lib, meminfo)
             getattr(lib, setdev)
             return lib, meminfo, setdev
-        except OSError:
+        except (OSError, AttributeError):
             continue
     return None, meminfo, setdev
 
@@ -297,60 +232,6 @@ def _query_uuids(lib: Any, backend: str, count: int) -> list[str]:
     return uuids
 
 
-def _query_nvml_devices() -> list[dict] | None:
-    """Full CUDA enumeration via NVML (driver-bundled, Linux + Windows).
-
-    Handle-based: no device switching, no structs with versioned layouts
-    (name/uuid/busId are string outputs; memory is a fixed 3xuint64).
-    Returns None when NVML is absent (caller falls back to cudart).
-    """
-    lib = _nvml_lib()
-    if lib is None:
-        return None
-    try:
-        lib.nvmlDeviceGetCount.restype = ctypes.c_int
-        lib.nvmlDeviceGetCount.argtypes = [ctypes.POINTER(ctypes.c_uint)]
-        n = ctypes.c_uint()
-        if lib.nvmlDeviceGetCount(ctypes.byref(n)) != 0:
-            return []
-        lib.nvmlDeviceGetHandleByIndex.restype = ctypes.c_int
-        lib.nvmlDeviceGetHandleByIndex.argtypes = [ctypes.c_uint, ctypes.POINTER(ctypes.c_void_p)]
-        out = []
-        for i in range(n.value):
-            try:
-                h = ctypes.c_void_p()
-                if lib.nvmlDeviceGetHandleByIndex(i, ctypes.byref(h)) != 0:
-                    continue
-                lib.nvmlDeviceGetName.restype = ctypes.c_int
-                nbuf = ctypes.create_string_buffer(128)
-                name = ""
-                if lib.nvmlDeviceGetName(h, nbuf, 128) == 0:
-                    name = nbuf.value.decode(errors="replace")
-                lib.nvmlDeviceGetMemoryInfo.restype = ctypes.c_int
-                mem = (ctypes.c_ulonglong * 3)()
-                vram = 0.0
-                if lib.nvmlDeviceGetMemoryInfo(h, mem) == 0:
-                    vram = mem[0] / (1024**3)
-                lib.nvmlDeviceGetPciInfo.restype = ctypes.c_int
-                pcibuf = ctypes.create_string_buffer(256)
-                bus_id = ""
-                if lib.nvmlDeviceGetPciInfo(h, pcibuf) == 0:
-                    bus_id = bytes(pcibuf.raw[:16]).split(b"\0", 1)[0].decode(errors="replace")
-                lib.nvmlDeviceGetUUID.restype = ctypes.c_int
-                ubuf = ctypes.create_string_buffer(96)
-                uuid = ""
-                if lib.nvmlDeviceGetUUID(h, ubuf, 96) == 0:
-                    uuid = _normalize_uuid(ubuf.value.decode(errors="replace"))
-                out.append(
-                    {"backend": "cuda", "index": i, "name": name, "vram_gb": vram, "pci_bus": bus_id, "uuid": uuid}
-                )
-            except OSError:
-                continue
-        return out
-    except OSError:
-        return None
-
-
 def _query_buses(lib: Any, backend: str, count: int) -> list[str]:
     bus_fn = getattr(lib, "hipDeviceGetPCIBusId" if backend == "rocm" else "cudaDeviceGetPCIBusId")
     bus_fn.restype = ctypes.c_int
@@ -368,28 +249,13 @@ def _query_buses(lib: Any, backend: str, count: int) -> list[str]:
 
 
 def list_devices(backend: str | None = None) -> list[dict]:
-    """Enumerate usable GPUs. Never raises (returns [] when unavailable).
+    """Enumerate visible GPUs. Never raises (returns [] when unavailable).
 
-    Each entry: backend, index (post-mask ordinal), name, vram_gb, pci_bus,
-    uuid (canonical hex, "" when the runtime cannot provide one).
-    Also used for the device list in error messages.
+    Each entry: backend, index, name, vram_gb, pci_bus, uuid (hex). Name and
+    uuid are only known for AMD ("unknown" and "" otherwise).
     """
-    out: list[dict] = []
-    if backend is None or backend == "cuda":
-        nvml_devs: list[dict] | None = None
-        try:
-            nvml_devs = _query_nvml_devices()
-        except OSError:
-            nvml_devs = None
-        if nvml_devs:
-            out.extend(nvml_devs)
-        else:
-            # No NVML (or no NVIDIA devices): cudart path gives unknown
-            # names and no uuids, but real VRAM/bus ids.
-            out.extend(_list_devices_runtime("cuda"))
-    if backend is None or backend == "rocm":
-        out.extend(_list_devices_runtime("rocm"))
-    return out
+    backends = [backend] if backend else ["rocm", "cuda"]
+    return [device for name in backends for device in _list_devices_runtime(name)]
 
 
 def _list_devices_runtime(backend: str) -> list[dict]:
@@ -419,61 +285,48 @@ def _list_devices_runtime(backend: str) -> list[dict]:
                     "uuid": uuids[i],
                 }
             )
-    except OSError:
+    except (OSError, AttributeError):
         pass
     return out
 
 
-def _resolve_device(devices: list[dict], spec: str | None, backend: str) -> int:
-    """Map a device spec to a backend-local index. Raises _BadDeviceSpec."""
+def _find_device(devices: list[dict], spec: str | None) -> int | None:
+    """Map a device spec to the index within its backend, None if nothing matches."""
     if not spec:
-        if not devices:
-            raise _BadDeviceSpec(f"no {backend} devices visible")
-        return devices[0]["index"]
-    if spec.lower().startswith("pci:"):
-        want = _normalize_pci(spec[4:])
-        for d in devices:
-            if _normalize_pci(d["pci_bus"]) == want:
-                return d["index"]
-    elif spec.lower().startswith("uuid:"):
-        want = _normalize_uuid(spec[5:])
-        for d in devices:
-            if d.get("uuid") and _normalize_uuid(d["uuid"]) == want:
-                return d["index"]
-    else:
-        try:
-            want_idx = int(spec)
-        except ValueError:
-            want_idx = None
-        if want_idx is not None:
-            for d in devices:
-                if d["index"] == want_idx:
-                    return want_idx
+        return devices[0]["index"] if devices else None
+    kind, _, value = spec.lower().partition(":")
+    for d in devices:
+        if kind == "pci" and _normalize_pci(d["pci_bus"]) == _normalize_pci(value):
+            return d["index"]
+        if kind == "uuid" and d["uuid"] and _normalize_uuid(d["uuid"]) == _normalize_uuid(value):
+            return d["index"]
+        if spec == str(d["index"]):
+            return d["index"]
+    return None
+
+
+def _bad_device(spec: str, devices: list[dict]) -> _BadDeviceSpec:
     lines = "\n".join(
-        f"  [{d['index']}] {d['name']} {d['vram_gb']:.1f}GB bus {d['pci_bus'] or '?'}"
-        f" uuid {d.get('uuid') or '?'} ({d['backend']})"
+        f"  {d['backend']} [{d['index']}] {d['name']} {d['vram_gb']:.1f}GB pci:{d['pci_bus'] or '?'}"
+        f" uuid:{d['uuid'] or '?'}"
         for d in devices
     )
-    raise _BadDeviceSpec(f"HIP_VIDSTAB_DEVICE={spec!r} matches no {backend} device.\nAvailable:\n{lines or '  (none)'}")
+    return _BadDeviceSpec(f"{_DEVICE_ENV}={spec!r} matches no usable device.\nAvailable:\n{lines}")
 
 
 def _select_backend() -> tuple[str, Path, Any, int]:
-    """Pick (backend, flavor lib, runtime lib, device index).
+    """Pick (backend, kernel library, runtime library, device index).
 
-    Order: HIP_VIDSTAB_BACKEND (auto|rocm|cuda, default auto, AMD first);
-    flavor .so must exist; runtime must load; at least the selected device
-    must enumerate. Raises _NoBackend / _BadDeviceSpec (both OSErrors/
-    ValueErrors the callers funnel to fallback or loud errors).
+    Raises _BadDeviceSpec if there are devices but none is the requested one,
+    _NoBackend if there are none.
     """
-    import os
-
-    want = os.environ.get(_BACKEND_ENV, "auto").strip().lower()
+    want = os.environ.get(_BACKEND_ENV, "").strip().lower() or "auto"
     if want not in ("auto", "rocm", "cuda"):
-        raise OSError(f"{_BACKEND_ENV}={want!r} invalid (auto|rocm|cuda)")
-    flavors = [want] if want in ("rocm", "cuda") else ("rocm", "cuda")
-    asked_device = os.environ.get(_DEVICE_ENV, "").strip() or None
+        raise _NoBackend(f"{_BACKEND_ENV}={want!r} invalid (auto|rocm|cuda)")
+    spec = os.environ.get(_DEVICE_ENV, "").strip() or None
     errors: list[str] = []
-    for be in flavors:
+    seen: list[dict] = []
+    for be in ("rocm", "cuda") if want == "auto" else (want,):
         lib_path = _flavor_lib(be)
         if not lib_path.is_file():
             errors.append(f"{be}: {lib_path.name} not shipped")
@@ -482,48 +335,44 @@ def _select_backend() -> tuple[str, Path, Any, int]:
         if rt is None:
             errors.append(f"{be}: no runtime library")
             continue
-        try:
-            devices = [d for d in list_devices(be)]
-        except OSError as exc:
-            errors.append(f"{be}: {exc}")
-            continue
-        try:
-            dev_idx = _resolve_device(devices, asked_device, be)
-        except _BadDeviceSpec:
-            if want in ("rocm", "cuda"):
-                raise  # explicit backend + bad spec: loud, no fall-through
-            errors.append(f"{be}: device spec unmatched")
-            continue
-        return be, lib_path, rt, dev_idx
+        devices = list_devices(be)
+        index = _find_device(devices, spec)
+        if index is not None:
+            return be, lib_path, rt, index
+        seen += devices
+        errors.append(f"{be}: no device")
+    if spec and seen:
+        raise _bad_device(spec, seen)
     raise _NoBackend("no usable GPU backend (" + "; ".join(errors) + ")")
 
 
-_FN_CACHE: dict[str, Any] = {}
+_LIB_CACHE: dict[str, Any] = {}
 
 
-def _load_library():
-    """Load the selected flavor library (cached per backend) + select device.
+def _load_library() -> tuple[Any, str, int]:
+    """Load the kernel library (once per backend) and pick the device.
 
-    Returns (fn, backend, device_index). Raises OSError when unusable —
-    the engine funnels that to ffmpeg fallback; explicit bad device specs
-    raise _BadDeviceSpec (loud valid=False downstream).
+    Returns (library, backend, device index). Raises OSError when unusable.
     """
     with _RUN_LOCK:  # one thread loads, the others wait
         backend, lib_path, _rt, dev_idx = _select_backend()
-        fn = _FN_CACHE.get(backend)
-        if fn is None:
-            lib = ctypes.CDLL(str(lib_path))
-            fn = lib.hip_process
-            fn.restype = ctypes.c_int
-            fn.argtypes = (
-                [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]
-                + [ctypes.c_void_p] * 3
-                + [ctypes.c_void_p] * 4
-                + [ctypes.c_void_p]
-                + [ctypes.c_int] * 8  # W,H,ms,step,blur,P,F,host_registered
-            )
-            _FN_CACHE[backend] = fn
-        return fn, backend, dev_idx
+        lib = _LIB_CACHE.get(backend)
+        if lib is None:
+            lib = _declare(ctypes.CDLL(str(lib_path)))
+            _LIB_CACHE[backend] = lib
+        return lib, backend, dev_idx
+
+
+def _declare(lib: Any) -> Any:
+    """Declare the functions of a kernel library."""
+    pointer, integer = ctypes.c_void_p, ctypes.c_int
+    lib.hip_process.restype = integer
+    lib.hip_process.argtypes = [pointer, integer] + [pointer] * 10 + [integer] * 7
+    lib.hip_cached_bytes.restype = ctypes.c_size_t
+    lib.hip_cached_bytes.argtypes = []
+    lib.hip_release.restype = None
+    lib.hip_release.argtypes = []
+    return lib
 
 
 def _set_device(backend: str, dev_idx: int) -> None:
@@ -549,72 +398,56 @@ def backend() -> str | None:
 def hip_available() -> bool:
     """Cached probe: True when a usable GPU backend exists.
 
-    A False here is the graceful-fallback signal for the engine (no wheel
-    backend usable, no GPU, or an unloadable stack). Failures log once.
-    NOTE: lru_cache freezes the first answer per process by design.
+    False means: use something else. The reason is logged once. The answer is
+    kept for the life of the process.
     """
     try:
         _load_library()
         return True
     except (OSError, ValueError) as exc:
-        logger.warning("hip jitter pipeline unavailable (%s); callers fall back", exc)
+        logger.warning("hip-vidstab is not usable: %s", exc)
         return False
 
 
-def calculate_optimal_batch_size(frames_shape, max_pairs=None, vram_safety_factor=0.85, verbose: bool = False):
-    """Calculate the VRAM-derived batch size (pairs per chunk).
+def _bytes_per_pair(shape: tuple[int, int]) -> int:
+    """Device memory for one pair with two frames of its own."""
+    h, w = shape
+    geo = compute_geometry(w, h)
+    per_field = _coarse_positions(geo) * 4 + 8 + 3 * 4  # error matrix, contrast, shift and error
+    return 2 * 2 * w * h + geo["field_num"] * per_field
 
-    85% of free VRAM by default, 1024-pair floor, 50k ceiling. Scales with
-    frame size from the measured ~0.55 MB/pair at 480x276. Auto-only: no
-    user-facing knobs.
 
-    Args:
-        frames_shape: (H, W) of frames at working resolution
-        max_pairs: Optional cap on the returned batch size
-        vram_safety_factor: Fraction of free VRAM to use (default 85%)
-        verbose: Log the VRAM breakdown (off by default: grading calls this
-            per measurement and would spam the task log)
+def calculate_optimal_batch_size(
+    frames_shape: tuple[int, int],
+    max_pairs: int | None = None,
+    vram_safety_factor: float = 0.85,
+    reusable_bytes: int = 0,
+) -> int:
+    """Pairs per GPU call for frames of (height, width), at least 1.
 
-    Returns:
-        Optimal batch size (number of pairs)
+    Uses ``vram_safety_factor`` of the free device memory plus
+    ``reusable_bytes`` (what the kernel library holds already).
     """
+    h, w = frames_shape
+    geo = compute_geometry(w, h)
+    limit = min(
+        max_pairs or MAX_BATCH_SIZE,
+        MAX_BATCH_SIZE,
+        MAX_THREADS // (2 * w * h),
+        MAX_THREADS // (geo["field_num"] * _coarse_positions(geo)),
+    )
     try:
-        _be, _lib, rt, _dev = _select_backend()
-        _, meminfo, _, _ = _RT_LIB_NAMES[_be]
-        meminfo_fn = getattr(rt, meminfo)
+        be, _lib, rt, _dev = _select_backend()
+        meminfo = getattr(rt, _RT_LIB_NAMES[be][1])
+        meminfo.restype = ctypes.c_int
+        meminfo.argtypes = [ctypes.POINTER(ctypes.c_size_t)] * 2
+        free, total = ctypes.c_size_t(), ctypes.c_size_t()
+        if meminfo(ctypes.byref(free), ctypes.byref(total)) == 0:
+            usable = vram_safety_factor * (free.value + reusable_bytes)
+            limit = min(limit, int(usable / _bytes_per_pair(frames_shape)))
     except (OSError, ValueError):
-        logger.warning("no GPU runtime; using fallback batch size")
-        return min(max_pairs or MAX_BATCH_SIZE, MAX_BATCH_SIZE)
-
-    free = ctypes.c_size_t()
-    total = ctypes.c_size_t()
-    meminfo_fn.restype = ctypes.c_int
-    meminfo_fn.argtypes = [ctypes.POINTER(ctypes.c_size_t), ctypes.POINTER(ctypes.c_size_t)]
-    rc = meminfo_fn(ctypes.byref(free), ctypes.byref(total))
-    if rc != 0:
-        logger.warning("memGetInfo failed (rc=%s); using fallback batch size", rc)
-        return min(max_pairs or MAX_BATCH_SIZE, MAX_BATCH_SIZE)
-
-    free_gb = free.value / (1024**3)
-
-    # VRAM per pair = frame_size * 2 (curr+prev) + SAD matrix + buffers
-    vram_per_pair_mb = VRAM_PER_PAIR_MB * (frames_shape[0] * frames_shape[1]) / (480 * 276)
-    vram_per_pair_bytes = vram_per_pair_mb * 1024 * 1024
-
-    max_pairs_by_vram = int((vram_safety_factor * free.value) / vram_per_pair_bytes)
-
-    optimal = max(MIN_BATCH_SIZE, min(max_pairs_by_vram, max_pairs or MAX_BATCH_SIZE, MAX_BATCH_SIZE))
-
-    if verbose:
-        logger.info(
-            "VRAM: free=%.2fGB, usable=%.2fGB, per_pair=%.2fMB, optimal_batch=%d pairs",
-            free_gb,
-            free_gb * vram_safety_factor,
-            vram_per_pair_mb,
-            optimal,
-        )
-
-    return optimal
+        logger.warning("free GPU memory is unknown")
+    return max(1, limit)
 
 
 # --- Geometry (vid.stab initFields replica) ---------------------------------
@@ -645,6 +478,27 @@ def compute_geometry(w: int, h: int) -> dict:
         "field_num": rows * cols,
         "max_fields": ACCURACY * (rows * cols) // 15,
     }
+
+
+def _coarse_positions(geo: dict) -> int:
+    """Search positions of the coarse round: the lattice and the center."""
+    return (2 * geo["max_shift"] // STEP_SIZE + 1) ** 2 + 1
+
+
+def _check_frames(pairs: list[tuple[np.ndarray, np.ndarray]]) -> None:
+    """Reject input that the kernels would misread."""
+    shape = getattr(pairs[0][0], "shape", None)
+    for pair in pairs:
+        for frame in pair:
+            if not isinstance(frame, np.ndarray) or frame.dtype != np.uint8 or frame.ndim != 2:
+                raise ValueError("frames must be 2D uint8 arrays (grayscale)")
+            if frame.shape != shape:
+                raise ValueError(f"all frames must have the same size, got {shape} and {frame.shape}")
+    h, w = shape
+    geo = compute_geometry(w, h)
+    margin = geo["field_size"] // 2 + geo["max_shift"]
+    if any(x < margin or y < margin or x + margin > w or y + margin > h for x, y, _size in geo["fields"]):
+        raise ValueError(f"frames of {w}x{h} are too small to measure motion, use at least 70x70")
 
 
 def select_from_scores(
@@ -684,39 +538,45 @@ def select_from_scores(
 # --- Pipeline ------------------------------------------------------------------
 
 
-def _process_chunk(pairs: list[tuple[np.ndarray, np.ndarray]], verbose: bool = False, fn=None) -> dict:
-    """Process a single chunk of pairs through the HIP pipeline."""
-    h, w = pairs[0][0].shape[:2]
+class _OutOfMemory(RuntimeError):
+    """The batch does not fit into device memory."""
+
+
+def _process_chunk(pairs: list[tuple[np.ndarray, np.ndarray]], lib: Any) -> dict:
+    """Measure one batch of pairs."""
+    h, w = pairs[0][0].shape
     geo = compute_geometry(w, h)
     F = geo["field_num"]
     P = len(pairs)
-    ftable = np.asarray(geo["fields"], dtype=np.int32)
+    fields = np.asarray(geo["fields"], dtype=np.int32)
 
-    # Named bindings MUST outlive the call (ctypes footgun: inline temporaries
-    # die after .ctypes.data is extracted and same-size temps reuse one address,
-    # so all pointers would alias the last temp).
-    curr_all = np.ascontiguousarray(np.stack([c for c, _ in pairs]))
-    prev_all = np.ascontiguousarray(np.stack([p for _, p in pairs]))
-    fx_c = np.ascontiguousarray(ftable[:, 0])
-    fy_c = np.ascontiguousarray(ftable[:, 1])
-    fs_c = np.ascontiguousarray(ftable[:, 2])
-    tx = np.zeros(P * F, dtype=np.int32)
-    ty = np.zeros(P * F, dtype=np.int32)
-    best = np.zeros(P * F, dtype=np.uint32)
-    contrast = np.zeros(P * F, dtype=np.float64)
-    stats = np.zeros(3, dtype=np.float64)
+    # Consecutive pairs share frames: upload and blur each one only once.
+    slots: dict[int, int] = {}
+    frames: list[np.ndarray] = []
+    index = np.empty((2, P), dtype=np.int32)
+    for p, pair in enumerate(pairs):
+        for side, frame in enumerate(pair):
+            slot = slots.setdefault(id(frame), len(frames))
+            if slot == len(frames):
+                frames.append(frame)
+            index[side, p] = slot
 
-    if fn is None:
-        fn, backend, dev_idx = _load_library()
-        _set_device(backend, dev_idx)
-    t0 = time.perf_counter()
-    rc = fn(
-        curr_all.ctypes.data,
-        prev_all.ctypes.data,
-        ctypes.c_size_t(curr_all.nbytes),
-        fx_c.ctypes.data,
-        fy_c.ctypes.data,
-        fs_c.ctypes.data,
+    # These names must outlive the call: ctypes only sees their addresses.
+    pixels = np.stack(frames)
+    fx, fy, fs = (np.ascontiguousarray(fields[:, i]) for i in range(3))
+    tx = np.zeros((P, F), dtype=np.int32)
+    ty = np.zeros((P, F), dtype=np.int32)
+    best = np.zeros((P, F), dtype=np.uint32)
+    contrast = np.zeros((P, F), dtype=np.float64)
+    stats = np.zeros(2, dtype=np.float64)
+    rc = lib.hip_process(
+        pixels.ctypes.data,
+        len(frames),
+        index[0].ctypes.data,
+        index[1].ctypes.data,
+        fx.ctypes.data,
+        fy.ctypes.data,
+        fs.ctypes.data,
         tx.ctypes.data,
         ty.ctypes.data,
         best.ctypes.data,
@@ -729,102 +589,69 @@ def _process_chunk(pairs: list[tuple[np.ndarray, np.ndarray]], verbose: bool = F
         BLUR_RADIUS,
         P,
         F,
-        1,
     )
-    wall = time.perf_counter() - t0
+    if rc == _OUT_OF_MEMORY:
+        raise _OutOfMemory("not enough GPU memory")
     if rc != 0:
-        raise RuntimeError(f"hip_process rc={rc}")
+        raise RuntimeError(f"hip_process failed (rc={rc})")
 
-    # Host: segmented selection on device contrasts + vectorized medians.
-    t1 = time.perf_counter()
-    txm = tx.reshape(P, F)
-    tym = ty.reshape(P, F)
-    bestm = best.astype(np.int64).reshape(P, F)
-    cm = contrast.reshape(P, F)
-    fsize = ftable[:, 2].astype(np.int64)
-    maxf = geo["max_fields"]
-    pad_x = np.full((P, maxf), np.nan)
-    pad_y = np.full((P, maxf), np.nan)
-    counts = np.zeros(P, dtype=np.int64)
+    # Like vid.stab, drop matches at the search limit: the real motion may be larger.
+    limit = geo["max_shift"]
+    good = (best < MAX_MATCH * fs.astype(np.int64) ** 2) & (np.abs(tx) < limit) & (np.abs(ty) < limit)
+    used = np.zeros((P, F), dtype=bool)
     for p in range(P):
-        picked = select_from_scores(cm[p].tolist(), geo["rows"], maxf, MIN_CONTRAST)
-        cand = [
-            (int(txm[p, i]), int(tym[p, i]))
-            for i in picked
-            if 0 <= float(bestm[p, i]) / float(fsize[i] * fsize[i]) < MAX_MATCH
-        ]
-        counts[p] = len(cand)
-        if cand:
-            pad_x[p, : len(cand)] = [v[0] for v in cand]
-            pad_y[p, : len(cand)] = [v[1] for v in cand]
-    with np.errstate(invalid="ignore"):
-        med_x = np.nanmedian(pad_x, axis=1)
-        med_y = np.nanmedian(pad_y, axis=1)
-    vectors: list = [None] * P
-    for p in range(P):
-        if counts[p]:
-            vectors[p] = (float(med_x[p]), float(med_y[p]), 0.0, int(counts[p]))
-    cpu_sec = time.perf_counter() - t1
-    if verbose:
-        logger.info(
-            "hip chunk pairs=%d fields=%d wall=%.2fs (up+comp=%.0fms down=%.0fms async=%s) select=%.2fs",
-            P,
-            F,
-            wall,
-            stats[0],
-            stats[1],
-            bool(stats[2]),
-            cpu_sec,
-        )
-    return {"vectors": vectors, "wall": wall, "stats": stats.tolist(), "cpu_sec": cpu_sec}
+        used[p, select_from_scores(contrast[p].tolist(), geo["rows"], geo["max_fields"])] = True
+    used &= good
+    counts = used.sum(axis=1)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)  # pairs without a usable field
+        med_x = np.nanmedian(np.where(used, tx, np.nan), axis=1)
+        med_y = np.nanmedian(np.where(used, ty, np.nan), axis=1)
+    vectors = [(float(med_x[p]), float(med_y[p]), 0.0, int(counts[p])) if counts[p] else None for p in range(P)]
+    return {"vectors": vectors, "stats": stats.tolist()}
 
 
 def run(pairs: list[tuple[np.ndarray, np.ndarray]], verbose: bool = False) -> dict:
-    """Run the batched HIP pipeline over frame pairs with VRAM-derived chunking.
-
-    The kernel library is loaded once and reused across chunks (streaming
-    pattern); chunks are processed when pairs exceed the VRAM-derived batch
-    size.
+    """Measure the motion between the two frames of each pair.
 
     Args:
-        pairs: list of (curr_frame, prev_frame) grayscale uint8 tuples at
-            working resolution (all frames must share the geometry)
-        verbose: log per-chunk timing (off by default)
+        pairs: (current, previous) grayscale uint8 frames, all of one size.
+            Pass the same array object where pairs share a frame: it is then
+            uploaded only once.
+        verbose: log the timing of each batch
 
     Returns:
-        dict with ``vectors`` (per-pair median translations or None),
-        ``wall``, ``stats`` (upload+compute ms, download ms, async flag),
-        ``cpu_sec``.
+        dict with ``vectors``, one (dx, dy, 0.0, number of fields) or None per
+        pair, and ``stats`` (GPU milliseconds: upload + compute, download).
+
+    Raises ValueError for unusable frames or a device that does not exist,
+    OSError without a usable GPU, RuntimeError if the GPU fails.
     """
     if not pairs:
-        return {"vectors": [], "wall": 0.0, "stats": [0.0, 0.0, 0.0], "cpu_sec": 0.0}
+        return {"vectors": [], "stats": [0.0, 0.0]}
+    _check_frames(pairs)
 
     with _RUN_LOCK:
-        fn, backend, dev_idx = _load_library()
+        lib, backend, dev_idx = _load_library()
         _set_device(backend, dev_idx)
-        optimal_batch = calculate_optimal_batch_size(pairs[0][0].shape, max_pairs=len(pairs))
-
-        if len(pairs) <= optimal_batch:
-            return _process_chunk(pairs, verbose, fn)
-
-        if verbose:
-            logger.info("processing %d pairs in chunks of %d", len(pairs), optimal_batch)
-
-        all_vectors: list = []
-        all_wall = 0.0
-        all_gpu = 0.0
-        all_cpu = 0.0
-        for i in range(0, len(pairs), optimal_batch):
-            chunk = pairs[i : i + optimal_batch]
-            result = _process_chunk(chunk, verbose, fn)
-            all_vectors.extend(result["vectors"])
-            all_wall += result["wall"]
-            all_gpu += result["stats"][0]
-            all_cpu += result["cpu_sec"]
-
-        return {
-            "vectors": all_vectors,
-            "wall": all_wall,
-            "stats": [all_gpu, 0.0, 1.0],
-            "cpu_sec": all_cpu,
-        }
+        batch = calculate_optimal_batch_size(
+            pairs[0][0].shape, max_pairs=len(pairs), reusable_bytes=lib.hip_cached_bytes()
+        )
+        vectors: list = []
+        stats = [0.0, 0.0]
+        while len(vectors) < len(pairs):
+            chunk = pairs[len(vectors) : len(vectors) + batch]
+            try:
+                result = _process_chunk(chunk, lib)
+            except _OutOfMemory:
+                # Other programs use the GPU too: free everything, try less.
+                lib.hip_release()
+                if len(chunk) == 1:
+                    raise
+                batch = (len(chunk) + 1) // 2
+                continue
+            if verbose:
+                logger.info("%d pairs: compute %.0f ms, download %.0f ms", len(chunk), *result["stats"])
+            vectors += result["vectors"]
+            stats = [a + b for a, b in zip(stats, result["stats"], strict=True)]
+        return {"vectors": vectors, "stats": stats}

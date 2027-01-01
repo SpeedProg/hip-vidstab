@@ -1,21 +1,20 @@
-# CUDA builder: HIP_PLATFORM=nvidia hipcc -> sm_80..sm_120 fatbin.
-# No GPU needed (device-independent compilation). UNVERIFIED numerically
-# (no NVIDIA hardware on hand) — output is compile-checked, experimental.
-# Usage: docker build -f docker/Dockerfile.cuda -t hip-vidstab-cuda-build .
-FROM nvidia/cuda:12.8.0-devel-ubuntu24.04
-ENV DEBIAN_FRONTEND=noninteractive HIP_PLATFORM=nvidia
+# Builds the kernel library for NVIDIA. Needs no GPU. The result is untested.
+#   docker build -f docker/Dockerfile.cuda -o src/hip_vidstab/kernels/lib/cuda .
+FROM nvidia/cuda:12.8.0-devel-ubuntu24.04 AS build
+# Only the HIP headers: they map HIP to CUDA calls, and nvcc compiles the result.
 RUN apt-get update -q \
- && apt-get install -y -q wget gnupg2 \
- && wget -qO - https://repo.radeon.com/rocm/rocm.gpg.key | apt-key add - \
- && echo 'deb [arch=amd64] https://repo.radeon.com/rocm/apt/7.14/ jammy main' \
+ && apt-get install -y -q curl gpg \
+ && curl -fsSL https://repo.radeon.com/rocm/rocm.gpg.key | gpg --dearmor -o /usr/share/keyrings/rocm.gpg \
+ && echo 'deb [arch=amd64 signed-by=/usr/share/keyrings/rocm.gpg] https://repo.radeon.com/rocm/apt/7.2 noble main' \
       > /etc/apt/sources.list.d/rocm.list \
  && apt-get update -q \
- && apt-get install -y -q hip-dev hip-runtime-nvidia \
- && rm -rf /var/lib/apt/lists/*
-WORKDIR /src
-COPY src/hip_vidstab/kernels/vidstab_sad.hip /src/
-RUN hipcc -O3 -fPIC --shared -o /src/libvidstab_sad_hip.so /src/vidstab_sad.hip \
-      --offload-arch=sm_80 --offload-arch=sm_86 --offload-arch=sm_87 \
-      --offload-arch=sm_89 --offload-arch=sm_90 --offload-arch=sm_100 \
-      --offload-arch=sm_120 \
- && ls -la /src/libvidstab_sad_hip.so
+ && cd /tmp && apt-get download hip-dev7.2.0 && dpkg -x hip-dev7.2.0_*.deb /hip
+COPY src/hip_vidstab/kernels/vidstab_sad.hip /src/vidstab_sad.cu
+RUN nvcc -O3 -std=c++17 -Xcompiler -fPIC -shared -D__HIP_PLATFORM_NVIDIA__ -I/hip/opt/rocm-7.2.0/include \
+      -gencode arch=compute_80,code=sm_80 -gencode arch=compute_86,code=sm_86 \
+      -gencode arch=compute_89,code=sm_89 -gencode arch=compute_90,code=sm_90 \
+      -gencode arch=compute_100,code=sm_100 -gencode arch=compute_120,code=sm_120 \
+      -cudart shared -o /src/libvidstab_sad_hip.so /src/vidstab_sad.cu
+
+FROM scratch
+COPY --from=build /src/libvidstab_sad_hip.so /

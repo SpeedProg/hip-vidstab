@@ -1,19 +1,19 @@
 [build-system]
-requires = ["setuptools>=68", "wheel"]
+requires = ["setuptools>=77", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "hip-vidstab"
-version = "0.1.1"
-description = "GPU (HIP/CUDA) camera-jitter measurement backend with ffmpeg-vidstab-compatible search"
+version = "0.1.2"
+description = "Camera shake measurement for videos on AMD GPUs (HIP/ROCm), with results close to ffmpeg's vidstabdetect"
 readme = "README.md"
 requires-python = ">=3.10"
-license = { text = "LGPL-2.1-or-later" }
+license = "LGPL-2.1-or-later"
+license-files = ["LICENSE"]
 keywords = ["video", "stabilization", "jitter", "hip", "cuda", "rocm"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Developers",
-    "License :: OSI Approved :: GNU Lesser General Public License v2.1 (LGPLv2.1)",
     "Operating System :: POSIX :: Linux",
     "Programming Language :: Python :: 3",
     "Topic :: Multimedia :: Video",
@@ -21,8 +21,8 @@ classifiers = [
 dependencies = ["numpy>=1.24"]
 
 [project.urls]
-Homepage = "https://github.com/speedprog/hip-vidstab"
-Repository = "https://github.com/speedprog/hip-vidstab"
+Homepage = "https://github.com/SpeedProg/hip-vidstab"
+Repository = "https://github.com/SpeedProg/hip-vidstab"
 
 [tool.setuptools.packages.find]
 where = ["src"]

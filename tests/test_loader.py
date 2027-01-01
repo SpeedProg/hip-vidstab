@@ -1,12 +1,8 @@
 """Loader/backend/device selection tests (no GPU required — all HIP libs mocked)."""
 
 import ctypes
-import sys
-from pathlib import Path
 
 import pytest
-
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 from hip_vidstab import pipeline as P
 
@@ -94,12 +90,11 @@ class _FakeRT:
         raise AttributeError(name)
 
 
-def _fake_fn(*args):
-    return 0
-
-
 class _FakeKernelLib:
-    hip_process = staticmethod(_fake_fn)
+    def __init__(self):
+        self.hip_process = lambda *args: 0
+        self.hip_cached_bytes = lambda: 0
+        self.hip_release = lambda: None
 
 
 def _patch_cdll(monkeypatch, present=(), devices=2):
@@ -128,10 +123,10 @@ def _clean_env(monkeypatch):
     monkeypatch.delenv("HIP_VIDSTAB_BACKEND", raising=False)
     monkeypatch.delenv("HIP_VIDSTAB_DEVICE", raising=False)
     P.hip_available.cache_clear()
-    P._FN_CACHE.clear()
+    P._LIB_CACHE.clear()
     yield
     P.hip_available.cache_clear()
-    P._FN_CACHE.clear()
+    P._LIB_CACHE.clear()
 
 
 def test_amd_first_when_both_present(monkeypatch, tmp_path):
@@ -188,11 +183,10 @@ def test_device_index_and_pci_specs(monkeypatch, tmp_path):
     _patch_cdll(monkeypatch, present=("rocm",))
     devs = P.list_devices("rocm")
     assert [(d["index"], d["pci_bus"]) for d in devs] == [(0, "0000:03:00.0"), (1, "00000000:04:00.0")]
-    assert P._resolve_device(devs, "1", "rocm") == 1
-    assert P._resolve_device(devs, "pci:0000:04:00.0", "rocm") == 1  # 8-hex domain matches 4-hex
-    assert P._resolve_device(devs, None, "rocm") == 0
-    with pytest.raises(P._BadDeviceSpec, match="Available"):
-        P._resolve_device(devs, "7", "rocm")
+    assert P._find_device(devs, "1") == 1
+    assert P._find_device(devs, "pci:0000:04:00.0") == 1  # 8-hex domain matches 4-hex
+    assert P._find_device(devs, None) == 0
+    assert P._find_device(devs, "7") is None
 
 
 def test_device_fields_come_from_stable_apis(monkeypatch, tmp_path):
@@ -248,20 +242,30 @@ def test_uuid_spec_matching_and_normalization(monkeypatch, tmp_path):
     _patch_cdll(monkeypatch, present=("rocm",))
     devs = P.list_devices("rocm")
     assert [d["uuid"] for d in devs] == ["01010101010101010101010101010101", "02020202020202020202020202020202"]
-    assert P._resolve_device(devs, "uuid:02020202020202020202020202020202", "rocm") == 1
+    assert P._find_device(devs, "uuid:02020202020202020202020202020202") == 1
     # GPU- prefix, dashes, case-insensitive
-    assert P._resolve_device(devs, "uuid:GPU-02020202-0202-0202-0202-020202020202", "rocm") == 1
-    with pytest.raises(P._BadDeviceSpec, match="uuid"):
-        P._resolve_device(devs, "uuid:deadbeef", "rocm")
+    assert P._find_device(devs, "uuid:GPU-02020202-0202-0202-0202-020202020202") == 1
+    assert P._find_device(devs, "uuid:deadbeef") is None
 
 
-def test_explicit_bad_spec_is_loud(monkeypatch, tmp_path):
+@pytest.mark.parametrize("backend", ["rocm", "auto", None])
+def test_a_device_that_does_not_exist_is_an_error(monkeypatch, tmp_path, backend):
     (tmp_path / "rocm").mkdir()
     (tmp_path / "rocm" / "libvidstab_sad_hip.so").touch()
     monkeypatch.setattr(P, "_ROCM_LIB", tmp_path / "rocm" / "libvidstab_sad_hip.so")
     monkeypatch.setattr(P, "_CUDA_LIB", tmp_path / "cuda" / "libvidstab_sad_hip.so")
-    monkeypatch.setenv("HIP_VIDSTAB_BACKEND", "rocm")
+    if backend:
+        monkeypatch.setenv("HIP_VIDSTAB_BACKEND", backend)
     monkeypatch.setenv("HIP_VIDSTAB_DEVICE", "9")
     _patch_cdll(monkeypatch, present=("rocm",))
     with pytest.raises(P._BadDeviceSpec, match="rocm-gpu-0"):
         P._select_backend()
+    assert P.hip_available() is False
+
+
+def test_missing_runtime_functions_do_not_raise(monkeypatch):
+    class Empty:
+        pass
+
+    monkeypatch.setattr(ctypes, "CDLL", lambda *a, **k: Empty())
+    assert P.list_devices() == []

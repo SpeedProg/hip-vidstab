@@ -1,132 +1,116 @@
 # hip-vidstab
 
-GPU (HIP/CUDA) camera-jitter measurement backend with
-ffmpeg-vidstab-compatible search semantics (`±0.5px` / `±2` stability
-tolerance, validated against `vidstabdetect`).
+Measures how the camera moves between video frames, on the GPU. It follows the search of ffmpeg's
+[vidstabdetect](https://ffmpeg.org/ffmpeg-filters.html#vidstabdetect-1) (the vid.stab library) and returns one motion
+vector per pair of frames. Use it to find shaky clips. It does not stabilize video.
 
-On very shaky clips the results can differ more: in a comparison of 30 clips, 28 were within ±0.5 px of
-`vidstabdetect`, and two strongly shaking clips differed by 1.4 and 2.6 px.
-
-Measures per-frame-pair translation vectors on the GPU; callers aggregate
-them into whatever score they need. The released wheel contains the kernel
-library for **AMD (ROCm)**. The code also supports NVIDIA (CUDA), but nobody has
-tested it and you must build that library yourself (see below). The probe picks
-**AMD first**, then NVIDIA, and reports unavailable so the caller can fall back (e.g. to
-ffmpeg) when no GPU backend works. **This package contains no ffmpeg code
-and no fallback logic** — absence handling belongs to the consumer.
-
-- License: **LGPL-2.1-or-later** (see LICENSE). No code is copied from
-  vid.stab; algorithms are reimplemented (provenance below).
-- Status: alpha. ROCm/gfx1100 fully verified; everything else is
-  compile-verified only (see support table).
+- Runs on **AMD GPUs** with ROCm on Linux. The code can also be built for NVIDIA, but nobody has tested that.
+- Takes frames as NumPy arrays. It does not read video files and contains no ffmpeg code.
+- Alpha: the interface can still change.
 
 ## Installation
 
-Download the wheel from the [releases](https://github.com/speedprog/hip-vidstab/releases) and install it:
+You need Python 3.10 or newer and the ROCm runtime (`libamdhip64.so.7`). Download the wheel from the
+[releases](https://github.com/SpeedProg/hip-vidstab/releases), then:
 
 ```sh
-pip install hip_vidstab-0.1.1-py3-none-linux_x86_64.whl
+pip install hip_vidstab-0.1.2-py3-none-linux_x86_64.whl
 ```
 
-It is not on PyPI, because PyPI does not accept wheels that need an installed GPU runtime.
+It is not on PyPI, which does not accept Linux wheels that need a separately installed library like the GPU runtime.
 
 ## Usage
 
 ```python
-from hip_vidstab import run, hip_available, backend, list_devices
+from hip_vidstab import hip_available, run
 
 if not hip_available():
-    ...  # caller fallback, e.g. ffmpeg vidstab
-result = run([(curr, prev), ...])  # grayscale uint8 pairs, same geometry
-vectors = result["vectors"]  # per-pair (dx, dy, 0.0, nfields) or None
+    ...  # no usable GPU: use something else, for example ffmpeg
+
+# frames: 2D uint8 NumPy arrays (grayscale), all of one size, at least 70x70
+pairs = [(frames[i], frames[i - 1]) for i in range(1, len(frames))]
+for vector in run(pairs)["vectors"]:
+    if vector is None:
+        ...  # nothing to measure, for example a black frame
+    else:
+        dx, dy, _, fields = vector  # motion in pixels, and how many fields it is based on
 ```
 
-Device selection (env wins over any stored setting):
+- **Range:** motion up to about 1/7 of the shorter side can be measured (38 px at 480x276). Scale frames down to measure
+  faster: the work grows quickly with the size.
+- **Precision:** each field gives whole pixels. The vector is the median of the fields.
+- **Memory:** long lists are split to fit the free GPU memory, and batches get smaller if it runs out. The buffers stay
+  allocated until the process ends.
+- **Threads:** `run` can be called from several threads, one call is processed at a time.
+- **Errors:** `run` raises `ValueError` for unusable frames or a device that does not exist, `OSError` without a usable
+  GPU and `RuntimeError` if the GPU fails.
+
+### Choosing a GPU
 
 ```sh
-HIP_VIDSTAB_BACKEND=auto|rocm|cuda   # default auto (AMD first)
-HIP_VIDSTAB_DEVICE=<index>|pci:<bus> # default: index 0 of selected backend
+HIP_VIDSTAB_BACKEND=auto|rocm|cuda                   # default auto: AMD first
+HIP_VIDSTAB_DEVICE=<index>|pci:<bus id>|uuid:<uuid>  # default: the first GPU
 ```
 
-Indices are post-mask ordinals (PyTorch/ORT convention):
-`HIP_VISIBLE_DEVICES` / `CUDA_VISIBLE_DEVICES` are honored automatically.
-`pci:` bus ids are stable across reboots/driver updates (`nvidia-smi` /
-`rocminfo` show them; 4- and 8-hex domains both match). UUID users: mask
-to one device via `CUDA_VISIBLE_DEVICES=<uuid>` and use index 0.
-Explicit bad specs fail loudly with the device list; `auto` mode falls
-through silently. `list_devices()` returns the enumerable table for UIs.
+`list_devices()` shows index, name, memory, bus id and UUID (name and UUID only for AMD). The index counts visible GPUs, so
+`HIP_VISIBLE_DEVICES` and `CUDA_VISIBLE_DEVICES` apply. If the chosen GPU does not exist, `run` raises an error that lists
+the available ones, and `hip_available()` logs it and returns `False`.
 
-## Support matrix
+## How close is it to ffmpeg?
 
-| Flavor | Archs (fatbin) | Parity vs vidstab | Notes |
-|---|---|---|---|
-| ROCm gfx1100 | ✅ verified here | 20/20 verdicts | RX 7900 XT host |
-| ROCm gfx1101/1102/1200/1201 | compile only | **experimental, unverified** | same fatbin |
-| CUDA sm_80/86/87/89/90/100/120 | not in the wheel | **experimental, unverified** | build it yourself |
+Measured with version 0.1.2 on 30 real clips scaled to a height of 276 px. Both got identical frames, and `vidstabdetect`
+(vid.stab 1.1.0) ran with `shakiness=8:accuracy=12:mincontrast=0.2`. For ffmpeg, the vector is the median of its fields.
 
-Testing policy: only hardware on hand is ever used. No self-hosted GPU
-runners, no deferred-hardware verification. Unverified archs ship
-compile-checked and clearly labeled; labels promote only on measured
-parity. Windows is absent (unbuildable without a Windows machine).
+| 5,207 pairs of frames | |
+|---|---|
+| Difference of at most 0.5 px | 98.6 % |
+| Largest difference | 8.5 px |
 
-Runtime prereqs: ROCm 7.x or 10.x userspace *or* CUDA 12.x
-(`nvidia-cuda-runtime-cu12` on PyPI covers the CUDA side).
+With known motion (a window moved over still pictures, 480 pairs, up to 38 px), both found the exact shift every time.
+Beyond the search range, both are unreliable.
 
-## Building wheels
+## Tested hardware
 
-Requires: Python 3.10+, `pip install build`, and (ROCm flavor) `hipcc`.
-No publishing happens in these steps — artifacts land in `dist/` only;
-uploads are manual and explicitly approved.
+| GPU | State |
+|---|---|
+| gfx1100 (RX 7900 XT) | tested, with ROCm 7.2 and 10.1 |
+| gfx1101, gfx1102, gfx1200, gfx1201 | in the wheel, compiled but never run |
+| NVIDIA | not in the wheel, compiles with CUDA 12.8 but never run |
+
+## Building
+
+For AMD, with `hipcc` and `pip install build`:
 
 ```sh
-build/build_wheel.sh            # ROCm .so + wheel + sdist
+./build_wheel.sh
 ```
 
-What it does: builds `kernels/lib/rocm/*.so` via `kernels/build.sh`
-(gfx1100/1101/1102/1200/1201 fatbin), packs the platform wheel
-(`py3-none-linux_x86_64`: one wheel for all Python versions), packs the sdist (sources only — the script
-fails the build if a `.so` slips in), and lists wheel contents.
-
-CUDA flavor (needs no GPU, needs Docker):
+This puts the wheel and the source archive in `dist/`. Without `hipcc`, or for NVIDIA, build the kernel library with Docker:
 
 ```sh
-docker build -f docker/Dockerfile.cuda -t hip-vidstab-cuda-build .
-docker create --name cwv hip-vidstab-cuda-build
-docker cp cwv:/src/libvidstab_sad_hip.so src/hip_vidstab/kernels/lib/cuda/
-docker rm cwv
-build/build_wheel.sh            # now packs both flavors (AMD-first probe)
+docker build -f docker/Dockerfile.rocm -o src/hip_vidstab/kernels/lib/rocm .
+docker build -f docker/Dockerfile.cuda -o src/hip_vidstab/kernels/lib/cuda .
+SKIP_KERNELS=1 ./build_wheel.sh   # packs the libraries that are there
 ```
 
-Tag notes: the wheel is `linux_x86_64`, not `manylinux_*` — honest,
-because the `.so` links external ROCm/CUDA runtimes by design (same
-convention as AMD's own wheels, which also skip auditwheel repair).
-The `.so` itself needs only glibc 2.2.5; the binding constraint is the
-GPU runtime, probed at import time. The sdist carries full sources
-(LGPL requirement) and never binaries.
+Tests: `pip install pytest && pytest`. They compile the kernels for the CPU with `g++` and compare them with a plain NumPy
+version. With a GPU, they also check that it gives exactly the same results.
 
-Release checklist (manual): bump `__version__` (+ `PIPELINE_VERSION`
-iff numerics/contract changed) → rebuild → parity battery per support
-table → upload wheel+sdist (maintainer only).
+## How it works
 
-## Algorithm provenance
+Every frame is box-blurred (7x7). Each field of the current frame is compared with the previous frame (sum of absolute
+differences), first on a grid with 6 px steps, then around the best match with 3 px and 1 px steps. The fields with the most
+contrast are used, spread over the picture, and the result is the median of their shifts.
 
-Search semantics mirror ffmpeg's vidstab (`motiondetect.c`, Georg
-Martius et al., LGPL-2.1-or-later — no code copied; formulas and field
-geometry reimplemented for comparability):
+Differences to vid.stab:
 
-- Block matching + SAD: Jain & Jain, *IEEE Trans. Communications*, 1981.
-- Coarse-to-fine step halving: Bergen, Anandan, Hanna & Hingorani,
-  *ECCV 1992*.
-- Michelson contrast field selection: Michelson, *Studies in Optics*,
-  Univ. of Chicago Press, 1927 (vid.stab adds the +0.1 term).
-- Center-biased search rationale: Li–Zeng–Liou 1994; Zhu–Ma 2000
-  (diamond search).
-- L1-optimal paths (Grundmann et al., CVPR 2011) belong to vid.stab's
-  *transform* side, which this package does not implement.
+- no second pass with small fields, and no fit of rotation and zoom
+- matches with a mean difference of 8 or more are dropped
+- every position is fully compared. vid.stab stops early when a position cannot win, which gives the same result
+- a fixed setting: accuracy 12, contrast 0.2, step 6
 
-Deliberate divergences (same tolerance gate): no early-exit (SPMD),
-refine-around-winner on the reference halving schedule, no fine field
-set / mean-match gating / transform fit (scoring, not stabilization),
-absolute `MAX_MATCH` plausibility bound, cross-pair batched launches,
-persistent grow-on-demand device buffers (hence single-stream,
-process-serialized calls), VRAM-derived auto-chunking.
+## License
+
+LGPL-2.1-or-later, see [LICENSE](LICENSE). The search, field layout and field selection are reimplemented after
+`motiondetect.c` of [vid.stab](https://github.com/georgmartius/vid.stab) by Georg Martius and others. vid.stab is under the
+same license since 2026, releases up to 1.1.2 were under the GPL.

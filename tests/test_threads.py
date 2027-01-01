@@ -1,13 +1,9 @@
 """Thread-safety regression test (needs a real GPU backend; skipped otherwise)."""
 
 import concurrent.futures
-import sys
-from pathlib import Path
 
 import numpy as np
 import pytest
-
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 import hip_vidstab.pipeline as hij
 
