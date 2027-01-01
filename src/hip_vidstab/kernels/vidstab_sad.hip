@@ -36,12 +36,21 @@ __device__ inline unsigned int sad4(unsigned int a, unsigned int b, unsigned int
 #endif
 }
 
+struct Bytes16 {
+  unsigned int w[4];
+};
+__device__ inline Bytes16 load16(const unsigned char* p) {
+  Bytes16 v;
+  memcpy(&v, p, 16);  // unaligned
+  return v;
+}
+
 __device__ inline int clamp_shift(int v, int ms) { return v > ms ? ms : (v < -ms ? -ms : v); }
 
 // ---- SAD + per-row winners ---------------------------------------------
 //
 // cand = center[row] + base[c], clamped to +-ms. Field sizes are multiples
-// of 16, so rows are compared four pixels at a time. Out-of-bounds patches
+// of 16, so rows are compared 16 pixels at a time. Out-of-bounds patches
 // (the caller only passes fields with enough margin; kept as defense) write
 // UINT32_MAX and can never win. Refine rounds include the previous center as
 // column 0.
@@ -74,7 +83,10 @@ __global__ void sad_kernel(
   for (int y = 0; y < sz; ++y) {
     const unsigned char* r0 = curr + (size_t)(c0y + y) * W + c0x;
     const unsigned char* r1 = prev + (size_t)(y0 + y) * W + x0;
-    for (int x = 0; x < sz; x += 4) sum = sad4(load4(r0 + x), load4(r1 + x), sum);
+    for (int x = 0; x < sz; x += 16) {
+      Bytes16 a = load16(r0 + x), b = load16(r1 + x);
+      for (int i = 0; i < 4; ++i) sum = sad4(a.w[i], b.w[i], sum);
+    }
   }
   sad[gid] = sum;
 }
