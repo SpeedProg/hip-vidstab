@@ -418,7 +418,7 @@ def _bytes_per_pair(shape: tuple[int, int]) -> int:
     """Device memory for one pair with two frames of its own."""
     h, w = shape
     geo = compute_geometry(w, h)
-    per_field = _coarse_positions(geo) * 4 + 8 + 3 * 4  # error matrix, contrast, shift and error
+    per_field = _coarse_positions(geo) * 4 + 8 + 2 * 3 * 4  # error matrix, contrast, shift and error (and hints)
     return 2 * 2 * w * h + geo["field_num"] * per_field
 
 

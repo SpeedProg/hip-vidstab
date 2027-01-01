@@ -119,7 +119,7 @@ version. With a GPU, they also check that it gives exactly the same results.
 Every frame is box-blurred (7x7). Each field of the current frame is compared with the previous frame (sum of absolute
 differences), first on a grid with 6 px steps, then around the best match with 3 px and 1 px steps. The fields with the most
 contrast are used, spread over the picture, and the result is the median of their shifts. A position is given up as soon as
-it is worse than no movement, which does not change the result.
+it is worse than one that was already measured, which does not change the result.
 
 Differences to vid.stab:
 
