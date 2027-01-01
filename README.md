@@ -77,12 +77,12 @@ Median time in ms for a list of pairs, version 0.1.2 on an RX 7900 XT, ffmpeg on
 
 | Frames | Pairs | Camera | hip-vidstab | vidstabdetect | |
 |---|---|---|---|---|---|
-| 480x276 | 60 | calm | 3.7 | 77 | 21x |
-| 480x276 | 60 | shaky | 3.7 | 74 | 20x |
-| 480x276 | 4000 | calm | 121 | 2711 | 22x |
-| 480x276 | 4000 | shaky | 126 | 2555 | 20x |
-| 1920x1080 | 240 | calm | 110 | 2676 | 24x |
-| 1920x1080 | 240 | shaky | 168 | 2783 | 17x |
+| 480x276 | 60 | calm | 3.1 | 77 | 25x |
+| 480x276 | 60 | shaky | 3.1 | 76 | 25x |
+| 480x276 | 4000 | calm | 103 | 2457 | 24x |
+| 480x276 | 4000 | shaky | 106 | 2467 | 23x |
+| 1920x1080 | 240 | calm | 93 | 2470 | 26x |
+| 1920x1080 | 240 | shaky | 107 | 2559 | 24x |
 
 The frames were generated and already decoded. The ffmpeg times include starting the program and reading the raw frames from
 a file. The first call in a process takes longer, because it starts the GPU.
